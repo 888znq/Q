@@ -47,10 +47,10 @@ class ArmedOrbView(context: Context) : View(context) {
     private val pool = Paint(Paint.ANTI_ALIAS_FLAG)
     private val dot = Paint(Paint.ANTI_ALIAS_FLAG)
 
-    private var floatT = 0f
+        private var floatT = 0f
     private var orbit = 0f
-    private val orbitTilt = floatArrayOf(-0.45f, 0.5f, 1.45f)
-    private val orbitSpin = floatArrayOf(1f, -1f, 2f)
+    private val orbitTilt = floatArrayOf(-1.0471976f, 0f, 1.0471976f)
+    private val orbitSpin = floatArrayOf(1.6f, -1.9f, 2.2f)
 
     private val starCount = 40
     private val seed = java.util.Random(7L)
@@ -216,57 +216,90 @@ class ArmedOrbView(context: Context) : View(context) {
             canvas.drawCircle(cx, cy, r + r * 0.85f * p, ring)
         }
 
-                val squeeze = 1f - 0.1f * charge + 0.08f * burst
-        drawArcs(canvas, r * 1.2f * squeeze, spin, 6, 36f, 4.5f * density, 230f * dim)
-        drawArcs(canvas, r * 1.36f * squeeze, -spin * 1.5f, 2, 46f, 2f * density, 160f * dim)
-        drawArcs(canvas, r * 1.52f * squeeze, spin * 0.4f, 36, 1f, 3f * density, 110f * dim)
+                        val squeeze = 1f - 0.12f * charge + 0.1f * burst
+                    drawArcs(canvas, r * 1.56f * squeeze, spin * 0.35f, 36, 1.5f, 2f * density, 90f * dim)
 
-                val coreR = r * (1f + 0.04f * wave - 0.08f * charge + 0.12f * burst * burst)
+                    val coreR = r * 0.36f * (1f + 0.06f * wave - 0.08f * charge + 0.16f * burst * burst)
 
-            drawOrbits(canvas, false, dim)
+                    drawOrbits(canvas, false, dim, squeeze)
 
-            canvas.save()
-            canvas.scale(coreR / r, coreR / r, cx, cy)
-            core.alpha = (255f * dim).toInt()
-            canvas.drawCircle(cx, cy, r, core)
-            rim.alpha = (255f * dim).toInt()
-            canvas.drawCircle(cx, cy, r, rim)
-            spec.alpha = (255f * dim).toInt()
-            canvas.drawCircle(cx - r * 0.35f, cy - r * 0.42f, r * 0.38f, spec)
-            canvas.restore()
+                    canvas.save()
+                    canvas.scale(coreR / r, coreR / r, cx, cy)
+                    core.alpha = (255f * dim).toInt()
+                    canvas.drawCircle(cx, cy, r, core)
+                    rim.alpha = (255f * dim).toInt()
+                    canvas.drawCircle(cx, cy, r, rim)
+                    spec.alpha = (255f * dim).toInt()
+                    canvas.drawCircle(cx - r * 0.35f, cy - r * 0.42f, r * 0.38f, spec)
+                    canvas.restore()
 
-            flash.alpha = (150f * burst * burst + 50f * charge).toInt().coerceIn(0, 255)
-            if (flash.alpha > 0) canvas.drawCircle(cx, cy, coreR, flash)
+                    dot.color = QHotTheme.orbCoreLight
+                    for (n in 0 until 3) {
+                        val na = orbit * 2.4f + n * (TAU / 3f)
+                        dot.alpha = (195f * dim).toInt()
+                        canvas.drawCircle(cx + cos(na) * coreR * 0.24f, cy + sin(na) * coreR * 0.24f, 3.2f * density, dot)
+                    }
 
-            drawOrbits(canvas, true, dim)
-            canvas.restore()
+                    flash.alpha = (165f * burst * burst + 60f * charge).toInt().coerceIn(0, 255)
+                    if (flash.alpha > 0) canvas.drawCircle(cx, cy, coreR, flash)
 
-            if (mode != Mode.OFF || burst > 0f || charging || charge > 0.01f) {
-                postInvalidateOnAnimation()
-            } else {
-                postInvalidateDelayed(33L)
-            }
-        }
+                    drawOrbits(canvas, true, dim, squeeze)
+                    canvas.restore()
 
-        /** Tilted particle rings; the back half is drawn before the core and the front half after it. */
-        private fun drawOrbits(canvas: Canvas, front: Boolean, dim: Float) {
-            dot.color = QHotTheme.orbCoreLight
-            for (k in 0 until 3) {
-                val ct = cos(orbitTilt[k])
-                val st = sin(orbitTilt[k])
-                val radius = r * (1.28f + 0.14f * k)
-                for (i in 0 until 18) {
-                    val a = i * (TAU / 18f) + orbit * orbitSpin[k]
-                    val depth = sin(a)
-                    if ((depth >= 0f) != front) continue
-                    val x = radius * cos(a)
-                    val y = radius * depth * 0.32f
-                    val near = (depth + 1f) * 0.5f
-                    dot.alpha = ((40f + 215f * near) * dim).toInt()
-                    canvas.drawCircle(cx + x * ct - y * st, cy + x * st + y * ct, (0.8f + 2.4f * near) * density, dot)
+                    if (mode != Mode.OFF || burst > 0f || charging || charge > 0.01f) {
+                        postInvalidateOnAnimation()
+                    } else {
+                        postInvalidateDelayed(33L)
+                    }
                 }
-            }
-        }
+
+                /** Tilted atomic electron shells and luminous orbiting electrons with motion trails. */
+                private fun drawOrbits(canvas: Canvas, front: Boolean, dim: Float, squeeze: Float) {
+                    val rx = r * 1.42f * squeeze
+                    val ry = rx * 0.34f
+                    if (!front) {
+                        ring.strokeWidth = 2.2f * density
+                        ring.alpha = (155f * dim).toInt().coerceIn(0, 255)
+                        oval.set(-rx, -ry, rx, ry)
+                        for (k in 0 until 3) {
+                            canvas.save()
+                            canvas.translate(cx, cy)
+                            canvas.rotate(Math.toDegrees(orbitTilt[k].toDouble()).toFloat())
+                            canvas.drawOval(oval, ring)
+                            canvas.restore()
+                        }
+                    }
+                    for (k in 0 until 3) {
+                        val ct = cos(orbitTilt[k])
+                        val st = sin(orbitTilt[k])
+                        val dir = if (orbitSpin[k] >= 0f) 1f else -1f
+                        for (e in 0 until 2) {
+                            val baseA = orbit * orbitSpin[k] + e * 3.1415927f + k * 0.7f
+                            val depth = sin(baseA)
+                            if ((depth >= 0f) != front) continue
+                            val near = (depth + 1f) * 0.5f
+                            for (t in 6 downTo 1) {
+                                val ta = baseA - dir * t * 0.09f
+                                val tx = rx * cos(ta)
+                                val ty = ry * sin(ta)
+                                dot.color = QHotTheme.orbAccent
+                                dot.alpha = (((7 - t) / 7f) * (70f + 120f * near) * dim).toInt().coerceIn(0, 255)
+                                canvas.drawCircle(cx + tx * ct - ty * st, cy + tx * st + ty * ct, (1.4f + 2.2f * near) * density * ((8 - t) / 8f), dot)
+                            }
+                            val ex = rx * cos(baseA)
+                            val ey = ry * sin(baseA)
+                            val px = cx + ex * ct - ey * st
+                            val py = cy + ex * st + ey * ct
+                            val er = (3.4f + 3.2f * near) * density
+                            dot.color = QHotTheme.orbHalo
+                            dot.alpha = ((95f + 115f * near) * dim).toInt().coerceIn(0, 255)
+                            canvas.drawCircle(px, py, er * 2.1f, dot)
+                            dot.color = QHotTheme.orbCoreLight
+                            dot.alpha = ((175f + 80f * near) * dim).toInt().coerceIn(0, 255)
+                            canvas.drawCircle(px, py, er, dot)
+                        }
+                    }
+                }
 
     private fun drawArcs(canvas: Canvas, radius: Float, start: Float, count: Int, sweep: Float, width: Float, alphaValue: Float) {
         ring.strokeWidth = width

@@ -3902,53 +3902,98 @@
     -webkit-user-select: none;
     -webkit-tap-highlight-color: transparent;
   }
-  #homeOrb[hidden] { display: none !important; }
+    #homeOrb[hidden] { display: none !important; }
     #homeOrb .ho-orb {
-    width: min(56vw, 56vh, 260px);
-    aspect-ratio: 1 / 1;
-    border-radius: 50%;
-    background: radial-gradient(circle at 35% 30%, #ffe4b5 0%, #ff8800 34%, #8a3200 70%, #0b0d12 100%);
-    box-shadow: 0 0 60px 12px rgba(255, 136, 0, 0.45), inset 0 0 40px rgba(255, 255, 255, 0.15);
-    animation: hoBreath 3.2s ease-in-out infinite;
-    will-change: transform;
-  }
-  #homeOrb.on .ho-orb {
-    animation-duration: 1s;
-    box-shadow: 0 0 80px 20px rgba(255, 136, 0, 0.7), inset 0 0 40px rgba(255, 255, 255, 0.25);
-  }
-  #homeOrb.pulse .ho-orb { animation: hoPulse 0.35s ease-out 1, hoBreath 3.2s ease-in-out 0.35s infinite; }
-  @keyframes hoBreath { 0%, 100% { transform: scale(0.94); } 50% { transform: scale(1.06); } }
-  @keyframes hoPulse { 0% { transform: scale(1); } 40% { transform: scale(1.18); } 100% { transform: scale(1); } }
-  #homeOrbDot {
-    position: fixed;
-    top: calc(2px + env(safe-area-inset-top, 0px));
-    right: 4px;
-    width: 28px;
-    height: 28px;
-    padding: 0;
-    z-index: 460;
-    border: 0;
-    background: transparent;
-    cursor: pointer;
-    -webkit-tap-highlight-color: transparent;
-  }
-  #homeOrbDot[hidden] { display: none !important; }
+      position: relative;
+      width: min(64vw, 64vh, 280px);
+      aspect-ratio: 1 / 1;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      will-change: transform;
+    }
+    #homeOrb .ho-core {
+      width: 26%;
+      height: 26%;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #fff4d6 0%, #ff8800 42%, #8a3200 82%, #1a0800 100%);
+      box-shadow: 0 0 36px 10px rgba(255, 136, 0, 0.65), inset 0 0 16px rgba(255, 255, 255, 0.35);
+      animation: hoBreath 3.2s ease-in-out infinite;
+      z-index: 2;
+    }
+    #homeOrb .ho-orbit {
+      position: absolute;
+      inset: 4%;
+      border-radius: 50%;
+      border: 2px solid rgba(255, 168, 52, 0.55);
+      box-shadow: 0 0 14px rgba(255, 136, 0, 0.35), inset 0 0 10px rgba(255, 136, 0, 0.2);
+      pointer-events: none;
+    }
+    #homeOrb .ho-orbit:nth-child(2) { transform: rotate(0deg) scaleY(0.34); }
+    #homeOrb .ho-orbit:nth-child(3) { transform: rotate(60deg) scaleY(0.34); }
+    #homeOrb .ho-orbit:nth-child(4) { transform: rotate(-60deg) scaleY(0.34); }
+    #homeOrb .ho-e {
+      position: absolute;
+      inset: 0;
+      animation: hoAtomOrbit 2.6s linear infinite;
+    }
+    #homeOrb .ho-orbit:nth-child(3) .ho-e { animation-delay: -0.86s; }
+    #homeOrb .ho-orbit:nth-child(4) .ho-e { animation-delay: -1.72s; }
+    #homeOrb .ho-e::after {
+      content: "";
+      position: absolute;
+      top: -6px;
+      left: 50%;
+      width: 12px;
+      height: 12px;
+      margin-left: -6px;
+      border-radius: 50%;
+      background: #fff4d6;
+      box-shadow: 0 0 12px 3px #ff8800, 0 0 24px 6px rgba(255, 136, 0, 0.75);
+    }
+    #homeOrb.on .ho-core {
+      animation-duration: 1s;
+      box-shadow: 0 0 54px 16px rgba(255, 136, 0, 0.85), inset 0 0 20px rgba(255, 255, 255, 0.45);
+    }
+    #homeOrb.on .ho-orbit {
+      border-color: rgba(255, 196, 92, 0.85);
+      box-shadow: 0 0 20px rgba(255, 136, 0, 0.6), inset 0 0 14px rgba(255, 136, 0, 0.35);
+    }
+    #homeOrb.on .ho-e { animation-duration: 0.95s; }
+    #homeOrb.pulse .ho-orb { animation: hoPulse 0.35s ease-out 1; }
+    @keyframes hoAtomOrbit { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
+    @keyframes hoBreath { 0%, 100% { transform: scale(0.92); } 50% { transform: scale(1.08); } }
+    @keyframes hoPulse { 0% { transform: scale(1); } 40% { transform: scale(1.16); } 100% { transform: scale(1); } }
+    #homeOrbDot {
+      position: fixed;
+      top: calc(2px + env(safe-area-inset-top, 0px));
+      right: 4px;
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      z-index: 460;
+      border: 0;
+      background: transparent;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+    }
+    #homeOrbDot[hidden] { display: none !important; }
     #homeOrbDot::after {
-    content: "";
-    position: absolute;
-    left: 7px;
-    top: 7px;
-    width: 14px;
-    height: 14px;
-    border-radius: 50%;
-    background: radial-gradient(circle at 35% 30%, #ffe4b5, #ff8800 60%, #8a3200);
-    box-shadow: 0 0 8px rgba(255, 136, 0, 0.7);
-    opacity: 0.55;
-  }
-  #homeOrbDot:active::after { opacity: 1; }
-</style>
+      content: "";
+      position: absolute;
+      left: 7px;
+      top: 7px;
+      width: 14px;
+      height: 14px;
+      border-radius: 50%;
+      background: radial-gradient(circle at 35% 30%, #fff4d6, #ff8800 60%, #8a3200);
+      box-shadow: 0 0 0 2px rgba(255, 136, 0, 0.45), 0 0 10px rgba(255, 136, 0, 0.85);
+      opacity: 0.65;
+    }
+    #homeOrbDot:active::after { opacity: 1; }
+  </style>
 
-<div id="homeOrb" aria-label="Orb"><div class="ho-orb"></div></div>
+  <div id="homeOrb" aria-label="Orb"><div class="ho-orb"><div class="ho-core"></div><div class="ho-orbit"><i class="ho-e"></i></div><div class="ho-orbit"><i class="ho-e"></i></div><div class="ho-orbit"><i class="ho-e"></i></div></div></div>
 <button id="homeOrbDot" type="button" aria-label="Show orb" hidden></button>
 
 <script id="homeOrbScript">

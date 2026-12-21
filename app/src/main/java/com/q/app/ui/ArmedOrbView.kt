@@ -11,6 +11,7 @@ import android.os.SystemClock
 import android.view.HapticFeedbackConstants
 import android.view.MotionEvent
 import android.view.View
+import com.q.app.projectq.QHotTheme
 import kotlin.math.hypot
 import kotlin.math.min
 import kotlin.math.sin
@@ -29,14 +30,13 @@ class ArmedOrbView(context: Context) : View(context) {
         }
 
     private val density = resources.displayMetrics.density
-    private val accent = Color.parseColor("#FFD600")
     private val halo = Paint(Paint.ANTI_ALIAS_FLAG)
     private val core = Paint(Paint.ANTI_ALIAS_FLAG)
     private val flash = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
     private val ring = Paint(Paint.ANTI_ALIAS_FLAG).apply {
         style = Paint.Style.STROKE
         strokeCap = Paint.Cap.ROUND
-        color = accent
+        color = QHotTheme.orbAccent
     }
     private val oval = RectF()
 
@@ -50,6 +50,49 @@ class ArmedOrbView(context: Context) : View(context) {
     private var charging = false
     private var burstStart = 0L
 
+    private val themeListener: (Boolean) -> Unit = { _ ->
+        post { applyHotTheme() }
+    }
+
+    init {
+        QHotTheme.init(context.applicationContext)
+        ring.color = QHotTheme.orbAccent
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        QHotTheme.addListener(themeListener)
+        applyHotTheme()
+    }
+
+    override fun onDetachedFromWindow() {
+        QHotTheme.removeListener(themeListener)
+        super.onDetachedFromWindow()
+    }
+
+    fun applyHotTheme() {
+        ring.color = QHotTheme.orbAccent
+        rebuildShaders()
+        invalidate()
+    }
+
+    private fun rebuildShaders() {
+        if (r <= 0f) return
+        val haloRgb = QHotTheme.orbHalo and 0x00FFFFFF
+        halo.shader = RadialGradient(
+            cx, cy, r * 1.8f,
+            intArrayOf((0x66 shl 24) or haloRgb, (0x22 shl 24) or haloRgb, haloRgb),
+            floatArrayOf(0.45f, 0.7f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        core.shader = RadialGradient(
+            cx - r * 0.25f, cy - r * 0.35f, r * 1.45f,
+            intArrayOf(QHotTheme.orbCoreLight, QHotTheme.orbAccent, QHotTheme.orbCoreMid, QHotTheme.orbCoreDeep),
+            floatArrayOf(0f, 0.3f, 0.75f, 1f),
+            Shader.TileMode.CLAMP
+        )
+    }
+
     fun fire() {
         burstStart = SystemClock.uptimeMillis()
         invalidate()
@@ -59,19 +102,7 @@ class ArmedOrbView(context: Context) : View(context) {
         cx = w / 2f
         cy = h / 2f
         r = min(w, h) * 0.27f
-        if (r <= 0f) return
-        halo.shader = RadialGradient(
-            cx, cy, r * 1.8f,
-            intArrayOf(0x66FFD600, 0x22FFD600, 0x0000F5D4),
-            floatArrayOf(0.45f, 0.7f, 1f),
-            Shader.TileMode.CLAMP
-        )
-        core.shader = RadialGradient(
-            cx - r * 0.25f, cy - r * 0.35f, r * 1.45f,
-            intArrayOf(Color.parseColor("#FFD600"), accent, Color.parseColor("#FFD600"), Color.parseColor("#FFD600")),
-            floatArrayOf(0f, 0.3f, 0.75f, 1f),
-            Shader.TileMode.CLAMP
-        )
+        rebuildShaders()
     }
 
     override fun onDraw(canvas: Canvas) {

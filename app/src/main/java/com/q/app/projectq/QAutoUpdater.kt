@@ -10,6 +10,7 @@ import com.q.app.fastvoice.ShizukuShell
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
+import java.io.File
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
@@ -20,18 +21,22 @@ object QAutoUpdater {
     private const val KEY_ENABLED = "auto_ota_enabled"
     private const val KEY_LAST_VER = "last_attempted_ver"
     private const val KEY_LAST_AT = "last_attempted_at"
-    private const val POLL_INTERVAL_MS = 5_000L
+    private const val KEY_HOT_THEME_REV = "hot_theme_rev"
+    private const val KEY_HOT_UI_REV = "hot_ui_rev"
+    private const val HOT_POLL_MS = 1_500L
+    private const val OTA_EVERY_TICKS = 4
     private const val RETRY_COOLDOWN_MS = 90_000L
 
     private val started = AtomicBoolean(false)
-    private val busy = AtomicBoolean(false)
+    private val busyOta = AtomicBoolean(false)
+    private val busyHot = AtomicBoolean(false)
     @Volatile private var appCtx: Context? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val httpClient = OkHttpClient.Builder()
-        .connectTimeout(8, TimeUnit.SECONDS)
-        .readTimeout(10, TimeUnit.SECONDS)
-        .callTimeout(15, TimeUnit.SECONDS)
+        .connectTimeout(6, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(12, TimeUnit.SECONDS)
         .build()
 
     fun isEnabled(context: Context): Boolean =
@@ -49,18 +54,24 @@ object QAutoUpdater {
 
     fun start(context: Context) {
         appCtx = context.applicationContext
+        QHotTheme.init(context.applicationContext)
         if (!started.compareAndSet(false, true)) return
         val t = Thread({
-            Log.i(TAG, "Auto-OTA watcher started (5s Firebase beacon poll)")
-            // Brief startup grace so Shizuku binder warms up cleanly
-            runCatching { Thread.sleep(2500L) }
+            Log.i(TAG, "Auto-OTA (6s) + Hot-Cache (1.5s) watcher started")
+            runCatching { Thread.sleep(1500L) }
+            var tick = 0
             while (started.get()) {
                 val ctx = appCtx
                 if (ctx != null && isEnabled(ctx)) {
-                    runCatching { pollOnce(ctx) }
-                        .onFailure { Log.w(TAG, "Poll error: ${it.message}") }
+                    runCatching { pollHotCacheOnce(ctx) }
+                        .onFailure { Log.w(TAG, "Hot-cache poll error: ${it.message}") }
+                    if (tick % OTA_EVERY_TICKS == 0) {
+                        runCatching { pollFullApkOnce(ctx) }
+                            .onFailure { Log.w(TAG, "OTA poll error: ${it.message}") }
+                    }
+                    tick++
                 }
-                runCatching { Thread.sleep(POLL_INTERVAL_MS) }
+                runCatching { Thread.sleep(HOT_POLL_MS) }
             }
         }, "QAutoUpdater").apply { isDaemon = true }
         t.start()
@@ -75,7 +86,8 @@ object QAutoUpdater {
         Thread({
             val ctx = appCtx ?: return@Thread
             if (isEnabled(ctx)) {
-                runCatching { pollOnce(ctx) }
+                runCatching { pollHotCacheOnce(ctx) }
+                runCatching { pollFullApkOnce(ctx) }
             }
         }, "QAutoUpdaterKick").apply { isDaemon = true; start() }
     }
@@ -88,6 +100,73 @@ object QAutoUpdater {
                 "Q updated to v$name (#$code)",
                 Toast.LENGTH_LONG
             ).show()
+        }
+    }
+
+    private fun fetchJsonText(path: String): String? {
+        val url = "${QConst.FIREBASE_FALLBACK_URL}/$path?t=${System.currentTimeMillis()}"
+        val req = Request.Builder()
+            .url(url)
+            .header("Cache-Control", "no-cache")
+            .header("User-Agent", QConst.USER_AGENT)
+            .get()
+            .build()
+        return httpClient.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) return null
+            val body = resp.body?.string().orEmpty().trim()
+            if (body.isEmpty() || body == "null") null else body
+        }
+    }
+
+    private fun pollHotCacheOnce(context: Context) {
+        if (!busyHot.compareAndSet(false, true)) return
+        try {
+            val rawMeta = fetchJsonText("q_hot/meta.json") ?: return
+            val meta = JSONObject(rawMeta)
+            val remoteThemeRev = meta.optLong("themeRev", 0L)
+            val remoteUiRev = meta.optLong("uiRev", 0L)
+            val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+            if (remoteThemeRev > prefs.getLong(KEY_HOT_THEME_REV, 0L)) {
+                val rawTheme = fetchJsonText("q_hot/theme.json")
+                if (!rawTheme.isNullOrBlank() && QHotTheme.saveAndApply(context, rawTheme)) {
+                    prefs.edit().putLong(KEY_HOT_THEME_REV, remoteThemeRev).apply()
+                    Log.i(TAG, "Applied hot-cache theme rev=$remoteThemeRev")
+                    mainHandler.post {
+                        Toast.makeText(
+                            context.applicationContext,
+                            "Q Hot-Theme applied!",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+
+            if (remoteUiRev > prefs.getLong(KEY_HOT_UI_REV, 0L)) {
+                val rawUi = fetchJsonText("q_hot/ui.json")
+                if (!rawUi.isNullOrBlank()) {
+                    val obj = runCatching { JSONObject(rawUi) }.getOrNull()
+                    if (obj != null) {
+                        val uiDir = File(context.applicationContext.filesDir, "q_hot/ui")
+                        uiDir.mkdirs()
+                        val keys = obj.keys()
+                        while (keys.hasNext()) {
+                            val k = keys.next()
+                            val cleanName = k.replace("__SLASH__", "/").replace("..", "").trimStart('/')
+                            val content = obj.optString(k, "")
+                            if (cleanName.isNotEmpty() && content.isNotEmpty()) {
+                                val outFile = File(uiDir, cleanName)
+                                outFile.parentFile?.mkdirs()
+                                outFile.writeText(content, Charsets.UTF_8)
+                            }
+                        }
+                        prefs.edit().putLong(KEY_HOT_UI_REV, remoteUiRev).apply()
+                        Log.i(TAG, "Cached hot-UI assets rev=$remoteUiRev")
+                    }
+                }
+            }
+        } finally {
+            busyHot.set(false)
         }
     }
 
@@ -104,24 +183,11 @@ object QAutoUpdater {
         }.getOrDefault(0L to "")
     }
 
-    private fun pollOnce(context: Context) {
-        if (!busy.compareAndSet(false, true)) return
+    private fun pollFullApkOnce(context: Context) {
+        if (!busyOta.compareAndSet(false, true)) return
         try {
             val (instCode, instName) = getInstalledVersion(context)
-            val url = "${QConst.FIREBASE_FALLBACK_URL}/q_ota/latest.json?t=${System.currentTimeMillis()}"
-            val req = Request.Builder()
-                .url(url)
-                .header("Cache-Control", "no-cache")
-                .header("User-Agent", QConst.USER_AGENT)
-                .get()
-                .build()
-
-            val body = httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return
-                resp.body?.string().orEmpty().trim()
-            }
-            if (body.isEmpty() || body == "null") return
-
+            val body = fetchJsonText("q_ota/latest.json") ?: return
             val json = JSONObject(body)
             val remoteCode = json.optLong("versionCode", 0L)
             val remoteName = json.optString("versionName", "")
@@ -137,7 +203,6 @@ object QAutoUpdater {
             if (lastAttemptVer == remoteCode && (now - lastAttemptAt) < RETRY_COOLDOWN_MS) {
                 return
             }
-
             if (!ShizukuShell.isReady()) {
                 Log.w(TAG, "Update v$remoteName (#$remoteCode) ready, waiting for Shizuku permission")
                 return
@@ -148,7 +213,7 @@ object QAutoUpdater {
                 .putLong(KEY_LAST_AT, now)
                 .apply()
 
-            Log.i(TAG, "New build detected: #$instCode -> #$remoteCode ($remoteName). Downloading...")
+            Log.i(TAG, "New APK build detected: #$instCode -> #$remoteCode ($remoteName). Downloading...")
             mainHandler.post {
                 Toast.makeText(
                     context.applicationContext,
@@ -179,7 +244,7 @@ object QAutoUpdater {
                 }
             }
         } finally {
-            busy.set(false)
+            busyOta.set(false)
         }
     }
 }

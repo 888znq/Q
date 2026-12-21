@@ -48,6 +48,7 @@ import com.q.app.fastvoice.TwoStepCommands
 import com.q.app.fastvoice.TwoStepItem
 import com.q.app.fastvoice.TwoStepKind
 import com.q.app.projectq.QAutoUpdater
+import com.q.app.projectq.QHotTheme
 import com.q.app.projectq.QDock
 import com.q.app.ui.ArmedOrbView
 import java.io.File
@@ -64,16 +65,16 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
 
     companion object {
-        private val BG = Color.parseColor("#000432")
-        private val SURFACE = Color.parseColor("#0B1045")
-        private val ROW_ALT = Color.parseColor("#060A3A")
-        private val ACCENT = Color.parseColor("#00F5D4")
-        private val GREEN = Color.parseColor("#00FF85")
-        private val OFF_BG = Color.parseColor("#181E52")
-        private val WARN = Color.parseColor("#FFD166")
-        private val DANGER = Color.parseColor("#FF3D5A")
-        private val TEXT_PRI = Color.parseColor("#EEF4FF")
-        private val TEXT_SEC = Color.parseColor("#93A6C8")
+        private val BG get() = QHotTheme.bg
+        private val SURFACE get() = QHotTheme.surface
+        private val ROW_ALT get() = QHotTheme.rowAlt
+        private val ACCENT get() = QHotTheme.accent
+        private val GREEN get() = QHotTheme.green
+        private val OFF_BG get() = QHotTheme.offBg
+        private val WARN get() = QHotTheme.warn
+        private val DANGER get() = QHotTheme.danger
+        private val TEXT_PRI get() = QHotTheme.textPri
+        private val TEXT_SEC get() = QHotTheme.textSec
     }
 
     private var dp = 1f
@@ -109,6 +110,15 @@ class MainActivity : Activity() {
     @Volatile private var cachedShizukuReady = false
     private var orb: ArmedOrbView? = null
     private var qDock: QDock? = null
+
+    private val hotThemeListener: (Boolean) -> Unit = { layoutChanged ->
+        runOnUiThread {
+            orb?.applyHotTheme()
+            if (layoutChanged && !isFinishing && !isDestroyed) {
+                recreate()
+            }
+        }
+    }
 
     private val registryListener: () -> Unit = {
         runOnUiThread {
@@ -170,6 +180,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         dp = resources.displayMetrics.density
 
+        QHotTheme.init(applicationContext)
         buildLayout()
         ensureMicAndStartVoice()
         QAutoUpdater.start(applicationContext)
@@ -223,6 +234,7 @@ class MainActivity : Activity() {
     override fun onResume() {
     super.onResume()
     qDock?.onResume()
+    QHotTheme.addListener(hotThemeListener)
     QAutoUpdater.kickNow(applicationContext)
     refreshSystemBadgesAsync()
         
@@ -235,6 +247,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        QHotTheme.removeListener(hotThemeListener)
         mainHandler.removeCallbacks(clockTicker)
     }
 
@@ -249,6 +262,7 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        QHotTheme.removeListener(hotThemeListener)
         mainHandler.removeCallbacks(clockTicker)
         CommandRegistry.removeListener(registryListener)
         GeminiLearnerService.onSessionUpdated = null
@@ -290,7 +304,7 @@ class MainActivity : Activity() {
         window.decorView.postDelayed({ updateSummary() }, 250L)
     }
 
-    private fun cardBackground(fill: Int = SURFACE, stroke: Int = Color.parseColor("#182266")): GradientDrawable =
+    private fun cardBackground(fill: Int = SURFACE, stroke: Int = QHotTheme.cardStroke): GradientDrawable =
         GradientDrawable().apply {
             setColor(fill)
             setStroke(px(1).coerceAtLeast(2), stroke)

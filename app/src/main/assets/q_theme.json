@@ -1,18 +1,18 @@
 {
   "bg": "#000000",
   "surface": "#0B1045",
-  "row_alt": "#060A3A",
-  "accent": "#00F5D4",
+    "row_alt": "#060A3A",
+  "accent": "#FF8800",
   "green": "#00FF85",
   "off_bg": "#181E52",
   "warn": "#FFD166",
   "danger": "#FF3D5A",
   "text_pri": "#EEF4FF",
   "text_sec": "#93A6C8",
-    "card_stroke": "#182266",
-        "orb_accent": "#000007",
-    "orb_core_light": "#14142E",
-    "orb_core_mid": "#08081A",
-    "orb_core_deep": "#000007",
-    "orb_halo": "#000007"
+      "card_stroke": "#182266",
+    "orb_accent": "#FF8800",
+    "orb_core_light": "#FFE0B2",
+    "orb_core_mid": "#E65100",
+    "orb_core_deep": "#3E1400",
+    "orb_halo": "#FF8800"
   }

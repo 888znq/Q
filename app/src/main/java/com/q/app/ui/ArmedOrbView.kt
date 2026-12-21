@@ -49,8 +49,8 @@ class ArmedOrbView(context: Context) : View(context) {
 
         private var floatT = 0f
     private var orbit = 0f
-    private val orbitTilt = floatArrayOf(-1.0471976f, 0f, 1.0471976f)
-    private val orbitSpin = floatArrayOf(1.6f, -1.9f, 2.2f)
+        private val wavePath = android.graphics.Path()
+    private val waveSpin = floatArrayOf(3f, -4f, 5f)
 
     private val starCount = 40
     private val seed = java.util.Random(7L)
@@ -221,7 +221,7 @@ class ArmedOrbView(context: Context) : View(context) {
 
                     val coreR = r * 0.36f * (1f + 0.06f * wave - 0.08f * charge + 0.16f * burst * burst)
 
-                    drawOrbits(canvas, false, dim, squeeze)
+                                        drawWaves(canvas, dim, squeeze)
 
                     canvas.save()
                     canvas.scale(coreR / r, coreR / r, cx, cy)
@@ -233,17 +233,8 @@ class ArmedOrbView(context: Context) : View(context) {
                     canvas.drawCircle(cx - r * 0.35f, cy - r * 0.42f, r * 0.38f, spec)
                     canvas.restore()
 
-                    dot.color = QHotTheme.orbCoreLight
-                    for (n in 0 until 3) {
-                        val na = orbit * 2.4f + n * (TAU / 3f)
-                        dot.alpha = (195f * dim).toInt()
-                        canvas.drawCircle(cx + cos(na) * coreR * 0.24f, cy + sin(na) * coreR * 0.24f, 3.2f * density, dot)
-                    }
-
-                    flash.alpha = (165f * burst * burst + 60f * charge).toInt().coerceIn(0, 255)
+                                        flash.alpha = (165f * burst * burst + 60f * charge).toInt().coerceIn(0, 255)
                     if (flash.alpha > 0) canvas.drawCircle(cx, cy, coreR, flash)
-
-                    drawOrbits(canvas, true, dim, squeeze)
                     canvas.restore()
 
                     if (mode != Mode.OFF || burst > 0f || charging || charge > 0.01f) {
@@ -253,51 +244,28 @@ class ArmedOrbView(context: Context) : View(context) {
                     }
                 }
 
-                /** Tilted atomic electron shells and luminous orbiting electrons with motion trails. */
-                private fun drawOrbits(canvas: Canvas, front: Boolean, dim: Float, squeeze: Float) {
-                    val rx = r * 1.42f * squeeze
-                    val ry = rx * 0.34f
-                    if (!front) {
-                        ring.strokeWidth = 2.2f * density
-                        ring.alpha = (155f * dim).toInt().coerceIn(0, 255)
-                        oval.set(-rx, -ry, rx, ry)
-                        for (k in 0 until 3) {
-                            canvas.save()
-                            canvas.translate(cx, cy)
-                            canvas.rotate(Math.toDegrees(orbitTilt[k].toDouble()).toFloat())
-                            canvas.drawOval(oval, ring)
-                            canvas.restore()
-                        }
-                    }
+                                /** Liquid wave rings that ripple and counter-rotate around the core. */
+                private fun drawWaves(canvas: Canvas, dim: Float, squeeze: Float) {
+                    val amp = r * 0.07f
                     for (k in 0 until 3) {
-                        val ct = cos(orbitTilt[k])
-                        val st = sin(orbitTilt[k])
-                        val dir = if (orbitSpin[k] >= 0f) 1f else -1f
-                        for (e in 0 until 2) {
-                            val baseA = orbit * orbitSpin[k] + e * 3.1415927f + k * 0.7f
-                            val depth = sin(baseA)
-                            if ((depth >= 0f) != front) continue
-                            val near = (depth + 1f) * 0.5f
-                            for (t in 6 downTo 1) {
-                                val ta = baseA - dir * t * 0.09f
-                                val tx = rx * cos(ta)
-                                val ty = ry * sin(ta)
-                                dot.color = QHotTheme.orbAccent
-                                dot.alpha = (((7 - t) / 7f) * (70f + 120f * near) * dim).toInt().coerceIn(0, 255)
-                                canvas.drawCircle(cx + tx * ct - ty * st, cy + tx * st + ty * ct, (1.4f + 2.2f * near) * density * ((8 - t) / 8f), dot)
-                            }
-                            val ex = rx * cos(baseA)
-                            val ey = ry * sin(baseA)
-                            val px = cx + ex * ct - ey * st
-                            val py = cy + ex * st + ey * ct
-                            val er = (3.4f + 3.2f * near) * density
-                            dot.color = QHotTheme.orbHalo
-                            dot.alpha = ((95f + 115f * near) * dim).toInt().coerceIn(0, 255)
-                            canvas.drawCircle(px, py, er * 2.1f, dot)
-                            dot.color = QHotTheme.orbCoreLight
-                            dot.alpha = ((175f + 80f * near) * dim).toInt().coerceIn(0, 255)
-                            canvas.drawCircle(px, py, er, dot)
+                        val base = r * (0.66f + 0.3f * k) * squeeze
+                        val lobes = 3 + k
+                        val phase = orbit * waveSpin[k]
+                        wavePath.rewind()
+                        for (i in 0 until 96) {
+                            val a = i * (TAU / 96f)
+                            val rad = base + amp * sin(lobes * a + phase) + amp * 0.45f * sin((lobes + 2) * a - phase * 2f)
+                            val x = cx + cos(a) * rad
+                            val y = cy + sin(a) * rad
+                            if (i == 0) wavePath.moveTo(x, y) else wavePath.lineTo(x, y)
                         }
+                        wavePath.close()
+                        ring.strokeWidth = 7f * density
+                        ring.alpha = ((55f - 12f * k) * dim).toInt().coerceIn(0, 255)
+                        canvas.drawPath(wavePath, ring)
+                        ring.strokeWidth = 2f * density
+                        ring.alpha = ((220f - 55f * k) * dim).toInt().coerceIn(0, 255)
+                        canvas.drawPath(wavePath, ring)
                     }
                 }
 

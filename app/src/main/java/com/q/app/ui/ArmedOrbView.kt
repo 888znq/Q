@@ -29,7 +29,7 @@ class ArmedOrbView(context: Context) : View(context) {
         }
 
     private val density = resources.displayMetrics.density
-    private val accent = Color.parseColor("#00F5D4")
+    private val accent = Color.parseColor("#FFD600")
     private val halo = Paint(Paint.ANTI_ALIAS_FLAG)
     private val core = Paint(Paint.ANTI_ALIAS_FLAG)
     private val flash = Paint(Paint.ANTI_ALIAS_FLAG).apply { color = Color.WHITE }
@@ -62,13 +62,13 @@ class ArmedOrbView(context: Context) : View(context) {
         if (r <= 0f) return
         halo.shader = RadialGradient(
             cx, cy, r * 1.8f,
-            intArrayOf(0x6600F5D4, 0x2200F5D4, 0x0000F5D4),
+            intArrayOf(0x66FFD600, 0x22FFD600, 0x0000F5D4),
             floatArrayOf(0.45f, 0.7f, 1f),
             Shader.TileMode.CLAMP
         )
         core.shader = RadialGradient(
             cx - r * 0.25f, cy - r * 0.35f, r * 1.45f,
-            intArrayOf(Color.parseColor("#D8FFF8"), accent, Color.parseColor("#0A3A6B"), Color.parseColor("#061650")),
+            intArrayOf(Color.parseColor("#FFD600"), accent, Color.parseColor("#FFD600"), Color.parseColor("#FFD600")),
             floatArrayOf(0f, 0.3f, 0.75f, 1f),
             Shader.TileMode.CLAMP
         )

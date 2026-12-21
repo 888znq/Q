@@ -99,9 +99,9 @@ class ArmedOrbView(context: Context) : View(context) {
     }
 
     override fun onSizeChanged(w: Int, h: Int, oldw: Int, oldh: Int) {
-        cx = w / 2f
+                cx = w / 2f
         cy = h / 2f
-        r = min(w, h) * 0.27f
+        r = min(w, h) * 0.32f
         rebuildShaders()
     }
 
@@ -136,8 +136,8 @@ class ArmedOrbView(context: Context) : View(context) {
             canvas.drawCircle(cx, cy, r + r * 0.85f * p, ring)
         }
 
-        val squeeze = 1f - 0.1f * charge + 0.08f * burst
-        drawArcs(canvas, r * 1.2f * squeeze, spin, 3, 70f, 3f * density, 230f * dim)
+                val squeeze = 1f - 0.1f * charge + 0.08f * burst
+        drawArcs(canvas, r * 1.2f * squeeze, spin, 6, 36f, 4.5f * density, 230f * dim)
         drawArcs(canvas, r * 1.36f * squeeze, -spin * 1.5f, 2, 46f, 2f * density, 160f * dim)
         drawArcs(canvas, r * 1.52f * squeeze, spin * 0.4f, 36, 1f, 3f * density, 110f * dim)
 

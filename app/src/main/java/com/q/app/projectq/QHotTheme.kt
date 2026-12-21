@@ -26,11 +26,11 @@ object QHotTheme {
     @Volatile var textSec: Int = Color.parseColor("#93A6C8"); private set
     @Volatile var cardStroke: Int = Color.parseColor("#182266"); private set
 
-    @Volatile var orbAccent: Int = Color.parseColor("#00F5D4"); private set
-    @Volatile var orbCoreLight: Int = Color.parseColor("#B8FFF6"); private set
-    @Volatile var orbCoreMid: Int = Color.parseColor("#00D4B8"); private set
-    @Volatile var orbCoreDeep: Int = Color.parseColor("#007A6E"); private set
-    @Volatile var orbHalo: Int = Color.parseColor("#00F5D4"); private set
+        @Volatile var orbAccent: Int = Color.parseColor("#000007"); private set
+    @Volatile var orbCoreLight: Int = Color.parseColor("#14142E"); private set
+    @Volatile var orbCoreMid: Int = Color.parseColor("#08081A"); private set
+    @Volatile var orbCoreDeep: Int = Color.parseColor("#000007"); private set
+    @Volatile var orbHalo: Int = Color.parseColor("#000007"); private set
 
     @Volatile private var initialized = false
     private val mainHandler = Handler(Looper.getMainLooper())

@@ -41,6 +41,56 @@ internal object ShizukuShell {
         }
     }
 
+    private fun newShizukuProcess(cmd: Array<String>): java.lang.Process? = runCatching {
+        val m = Shizuku::class.java.getDeclaredMethod(
+            "newProcess",
+            Array<String>::class.java,
+            Array<String>::class.java,
+            String::class.java
+        )
+        m.isAccessible = true
+        m.invoke(null, cmd, null, null) as? java.lang.Process
+    }.getOrNull()
+
+    fun writeBytesToPath(bytes: ByteArray, dstPath: String, mode: String = "644"): Pair<Boolean, String> {
+        if (!isReady()) return false to "SHIZUKU NOT READY"
+        val safePath = dstPath.replace("'", "'\\''")
+        val p = newShizukuProcess(arrayOf("sh", "-c", "cat > '$safePath' && chmod $mode '$safePath'"))
+            ?: return false to "SHIZUKU PROC FAILED"
+        return runCatching {
+            p.outputStream.use { it.write(bytes); it.flush() }
+            val err = p.errorStream.bufferedReader().use { it.readText() }.trim()
+            val code = p.waitFor()
+            if (code == 0) true to "" else false to (err.ifBlank { "stage exit=$code" })
+        }.getOrElse { false to (it.message ?: "stage io error") }
+    }
+
+    fun streamFileToPath(src: java.io.File, dstPath: String, mode: String = "644"): Pair<Boolean, String> {
+        if (!isReady()) return false to "SHIZUKU NOT READY"
+        val safePath = dstPath.replace("'", "'\\''")
+        val p = newShizukuProcess(arrayOf("sh", "-c", "cat > '$safePath' && chmod $mode '$safePath'"))
+            ?: return false to "SHIZUKU PROC FAILED"
+        return runCatching {
+            p.outputStream.use { out ->
+                src.inputStream().use { inp -> inp.copyTo(out, 32768) }
+                out.flush()
+            }
+            val err = p.errorStream.bufferedReader().use { it.readText() }.trim()
+            val code = p.waitFor()
+            if (code == 0) true to "" else false to (err.ifBlank { "stage exit=$code" })
+        }.getOrElse { false to (it.message ?: "stage io error") }
+    }
+
+    fun launchDetachedScript(scriptPath: String): Boolean {
+        if (!isReady()) return false
+        val safe = scriptPath.replace("'", "'\\''")
+        val launcher = "if command -v setsid >/dev/null 2>&1; then " +
+            "setsid sh '$safe' </dev/null >/dev/null 2>&1 & " +
+            "else nohup sh '$safe' </dev/null >/dev/null 2>&1 & fi"
+        val p = newShizukuProcess(arrayOf("sh", "-c", launcher)) ?: return false
+        return runCatching { p.waitFor() == 0 }.getOrDefault(false)
+    }
+
     private fun ensureLocked(): BufferedWriter? {
         val curProc = proc
         val curWriter = writer

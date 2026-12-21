@@ -31,6 +31,7 @@ object QAutoUpdater {
     private val busyOta = AtomicBoolean(false)
     private val busyHot = AtomicBoolean(false)
     @Volatile private var appCtx: Context? = null
+    @Volatile private var lastShizukuWarnAt = 0L
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val httpClient = OkHttpClient.Builder()
@@ -152,7 +153,7 @@ object QAutoUpdater {
                         val keys = obj.keys()
                         while (keys.hasNext()) {
                             val k = keys.next()
-                            val cleanName = k.replace("__SLASH__", "/").replace("..", "").trimStart('/')
+                            val cleanName = k.replace("__SLASH__", "/").replace("__DOT__", ".").replace("..", "").trimStart('/')
                             val content = obj.optString(k, "")
                             if (cleanName.isNotEmpty() && content.isNotEmpty()) {
                                 val outFile = File(uiDir, cleanName)
@@ -205,6 +206,16 @@ object QAutoUpdater {
             }
             if (!ShizukuShell.isReady()) {
                 Log.w(TAG, "Update v$remoteName (#$remoteCode) ready, waiting for Shizuku permission")
+                if (now - lastShizukuWarnAt > 300_000L) {
+                    lastShizukuWarnAt = now
+                    mainHandler.post {
+                        Toast.makeText(
+                            context.applicationContext,
+                            "Q v$remoteName ready - start Shizuku to auto-install",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
                 return
             }
 

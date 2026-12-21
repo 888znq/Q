@@ -320,9 +320,8 @@ object QNet {
     }
 
     fun downloadAndInstallViaShizuku(context: Context, release: QReleaseInfo): String {
-        val updatesDir = context.getExternalFilesDir("updates")
-            ?: return "NO EXTERNAL STORAGE — use OPEN RELEASE PAGE"
-        updatesDir.mkdirs()
+        if (!ShizukuShell.isReady()) return "SHIZUKU NOT READY"
+        val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
         val apkFile = File(updatesDir, QConst.RELEASE_APK_NAME)
         val dlClient = client.newBuilder()
             .callTimeout(180, TimeUnit.SECONDS)
@@ -358,20 +357,47 @@ object QNet {
                 release.assetSize
             )
         }
-        val path = apkFile.absolutePath.replace("'", "'\\''")
+
+        val tmpApk = "/data/local/tmp/q-update.apk"
+        val tmpScript = "/data/local/tmp/q-ota.sh"
+        val (staged, stageErr) = ShizukuShell.streamFileToPath(apkFile, tmpApk, "644")
+        runCatching { apkFile.delete() }
+        if (!staged) return "Stage failed: $stageErr"
+
         val pkg = context.packageName
         val launcher = "$pkg/.MainActivity"
-        val cmd = "cp '$path' /data/local/tmp/q-update.apk && chmod 644 /data/local/tmp/q-update.apk && " +
-            "(trap '' HUP; sleep 1; " +
-            "(pm install -r -d /data/local/tmp/q-update.apk || pm install -r /data/local/tmp/q-update.apk) && " +
-            "sleep 1 && " +
-            "(am start -n $launcher -f 0x10008000 --ez ota_reopened true || " +
-            "(sleep 2 && am start -n $launcher -f 0x10008000 --ez ota_reopened true)); " +
-            "rm -f /data/local/tmp/q-update.apk) </dev/null >/data/local/tmp/q-ota.log 2>&1 &"
-        return if (ShizukuShell.runFast(cmd)) {
+        val script = """
+            #!/system/bin/sh
+            trap '' HUP TERM INT
+            LOG=/data/local/tmp/q-ota.log
+            echo "=== Q OTA $(date) ===" > "${'$'}LOG"
+            sleep 1
+            SZ=$(wc -c < $tmpApk | tr -dc '0-9')
+            if cmd package install -r -g -i com.android.shell -S "${'$'}SZ" < $tmpApk >> "${'$'}LOG" 2>&1 \
+               || pm install -r -g $tmpApk </dev/null >> "${'$'}LOG" 2>&1 \
+               || pm install -r $tmpApk </dev/null >> "${'$'}LOG" 2>&1; then
+              echo "INSTALL_OK" >> "${'$'}LOG"
+              sleep 1
+              am start --user 0 -W -n $launcher -f 0x10008000 --ez ota_reopened true >> "${'$'}LOG" 2>&1 \
+                || (sleep 2 && am start --user 0 -n $launcher -f 0x10008000 --ez ota_reopened true >> "${'$'}LOG" 2>&1) \
+                || monkey -p $pkg -c android.intent.category.LAUNCHER 1 >> "${'$'}LOG" 2>&1
+            else
+              echo "INSTALL_FAIL" >> "${'$'}LOG"
+            fi
+            rm -f $tmpApk $tmpScript
+        """.trimIndent() + "\n"
+
+        val (wroteScript, scriptErr) = ShizukuShell.writeBytesToPath(
+            script.toByteArray(Charsets.UTF_8),
+            tmpScript,
+            "755"
+        )
+        if (!wroteScript) return "Script stage failed: $scriptErr"
+
+        return if (ShizukuShell.launchDetachedScript(tmpScript)) {
             "INSTALLING_DETACHED"
         } else {
-            "SHIZUKU NOT READY"
+            "DETACH LAUNCH FAILED"
         }
     }
 }

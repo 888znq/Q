@@ -361,6 +361,7 @@ class FastVoiceService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        com.q.app.projectq.QAutoUpdater.start(applicationContext)
         destroyed = false
         val firstStart = !isRunning
         warmPool.execute {

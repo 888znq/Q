@@ -359,11 +359,17 @@ object QNet {
             )
         }
         val path = apkFile.absolutePath.replace("'", "'\\''")
-        val cmd = "cp '$path' /data/local/tmp/q-update.apk && " +
-            "pm install -r /data/local/tmp/q-update.apk; " +
-            "rm -f /data/local/tmp/q-update.apk"
+        val pkg = context.packageName
+        val launcher = "$pkg/.MainActivity"
+        val cmd = "cp '$path' /data/local/tmp/q-update.apk && chmod 644 /data/local/tmp/q-update.apk && " +
+            "(trap '' HUP; sleep 1; " +
+            "(pm install -r -d /data/local/tmp/q-update.apk || pm install -r /data/local/tmp/q-update.apk) && " +
+            "sleep 1 && " +
+            "(am start -n $launcher -f 0x10008000 --ez ota_reopened true || " +
+            "(sleep 2 && am start -n $launcher -f 0x10008000 --ez ota_reopened true)); " +
+            "rm -f /data/local/tmp/q-update.apk) </dev/null >/data/local/tmp/q-ota.log 2>&1 &"
         return if (ShizukuShell.runFast(cmd)) {
-            "Install command sent. The app restarts if it succeeds."
+            "INSTALLING_DETACHED"
         } else {
             "SHIZUKU NOT READY"
         }

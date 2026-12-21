@@ -47,6 +47,7 @@ import com.q.app.fastvoice.TeachOverlayController
 import com.q.app.fastvoice.TwoStepCommands
 import com.q.app.fastvoice.TwoStepItem
 import com.q.app.fastvoice.TwoStepKind
+import com.q.app.projectq.QAutoUpdater
 import com.q.app.projectq.QDock
 import com.q.app.ui.ArmedOrbView
 import java.io.File
@@ -171,6 +172,10 @@ class MainActivity : Activity() {
 
         buildLayout()
         ensureMicAndStartVoice()
+        QAutoUpdater.start(applicationContext)
+        if (intent?.getBooleanExtra("ota_reopened", false) == true) {
+            QAutoUpdater.notifyReopened(this)
+        }
 
         execPool.execute {
             CommandRegistry.init(this)
@@ -218,6 +223,7 @@ class MainActivity : Activity() {
     override fun onResume() {
     super.onResume()
     qDock?.onResume()
+    QAutoUpdater.kickNow(applicationContext)
     refreshSystemBadgesAsync()
         
         
@@ -276,6 +282,10 @@ class MainActivity : Activity() {
             FastVoiceService.stop(this)
         } else {
             ensureMicAndStartVoice()
+        QAutoUpdater.start(applicationContext)
+        if (intent?.getBooleanExtra("ota_reopened", false) == true) {
+            QAutoUpdater.notifyReopened(this)
+        }
         }
         window.decorView.postDelayed({ updateSummary() }, 250L)
     }

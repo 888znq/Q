@@ -52,7 +52,7 @@ class ArmedOrbView(context: Context) : View(context) {
         private val wavePath = android.graphics.Path()
     private val waveSpin = floatArrayOf(3f, -4f, 5f)
 
-    private val starCount = 40
+        private val starCount = 120
     private val seed = java.util.Random(7L)
     private val starX = FloatArray(starCount) { seed.nextFloat() }
     private val starY = FloatArray(starCount) { seed.nextFloat() }
@@ -216,8 +216,17 @@ class ArmedOrbView(context: Context) : View(context) {
             canvas.drawCircle(cx, cy, r + r * 0.85f * p, ring)
         }
 
-                        val squeeze = 1f - 0.12f * charge + 0.1f * burst
-                    drawArcs(canvas, r * 1.56f * squeeze, spin * 0.35f, 36, 1.5f, 2f * density, 90f * dim)
+                                                val squeeze = 1f - 0.12f * charge + 0.1f * burst
+                        drawArcs(canvas, r * 1.56f * squeeze, spin * 0.35f, 36, 1.5f, 2f * density, 90f * dim)
+
+                        val haloPulse = 0.5f + 0.5f * sin(floatT * 1.8f + breath)
+                        val outerHaloR = r * (1.68f + 0.10f * haloPulse) * squeeze
+                        ring.strokeWidth = 6f * density
+                        ring.alpha = ((24f + 22f * haloPulse) * dim).toInt().coerceIn(0, 255)
+                        canvas.drawCircle(cx, cy, outerHaloR, ring)
+                        ring.strokeWidth = 1.5f * density
+                        ring.alpha = ((58f + 46f * haloPulse) * dim).toInt().coerceIn(0, 255)
+                        canvas.drawCircle(cx, cy, outerHaloR, ring)
 
                     val coreR = r * 0.36f * (1f + 0.06f * wave - 0.08f * charge + 0.16f * burst * burst)
 

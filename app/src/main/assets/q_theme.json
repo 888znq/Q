@@ -1,5 +1,5 @@
 {
-  "bg": "#000000",
+    "bg": "#04020F",
   "surface": "#0B1045",
     "row_alt": "#060A3A",
   "accent": "#FF8800",
@@ -10,9 +10,9 @@
   "text_pri": "#EEF4FF",
   "text_sec": "#93A6C8",
       "card_stroke": "#182266",
-    "orb_accent": "#FF8800",
-    "orb_core_light": "#FFE0B2",
-    "orb_core_mid": "#E65100",
-    "orb_core_deep": "#3E1400",
-    "orb_halo": "#FF8800"
+        "orb_accent": "#7C5CFF",
+    "orb_core_light": "#D9F7FF",
+    "orb_core_mid": "#3A1FB8",
+    "orb_core_deep": "#0A0433",
+    "orb_halo": "#22D3EE"
   }

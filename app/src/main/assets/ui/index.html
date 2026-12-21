@@ -3903,18 +3903,18 @@
     -webkit-tap-highlight-color: transparent;
   }
   #homeOrb[hidden] { display: none !important; }
-  #homeOrb .ho-orb {
+    #homeOrb .ho-orb {
     width: min(56vw, 56vh, 260px);
     aspect-ratio: 1 / 1;
     border-radius: 50%;
-    background: radial-gradient(circle at 35% 30%, #cfe0ff 0%, #528bff 34%, #1d2f7a 70%, #0b0d12 100%);
-    box-shadow: 0 0 60px 12px rgba(82, 139, 255, 0.45), inset 0 0 40px rgba(255, 255, 255, 0.15);
+    background: radial-gradient(circle at 35% 30%, #ffe4b5 0%, #ff8800 34%, #8a3200 70%, #0b0d12 100%);
+    box-shadow: 0 0 60px 12px rgba(255, 136, 0, 0.45), inset 0 0 40px rgba(255, 255, 255, 0.15);
     animation: hoBreath 3.2s ease-in-out infinite;
     will-change: transform;
   }
   #homeOrb.on .ho-orb {
     animation-duration: 1s;
-    box-shadow: 0 0 80px 20px rgba(82, 139, 255, 0.7), inset 0 0 40px rgba(255, 255, 255, 0.25);
+    box-shadow: 0 0 80px 20px rgba(255, 136, 0, 0.7), inset 0 0 40px rgba(255, 255, 255, 0.25);
   }
   #homeOrb.pulse .ho-orb { animation: hoPulse 0.35s ease-out 1, hoBreath 3.2s ease-in-out 0.35s infinite; }
   @keyframes hoBreath { 0%, 100% { transform: scale(0.94); } 50% { transform: scale(1.06); } }
@@ -3933,7 +3933,7 @@
     -webkit-tap-highlight-color: transparent;
   }
   #homeOrbDot[hidden] { display: none !important; }
-  #homeOrbDot::after {
+    #homeOrbDot::after {
     content: "";
     position: absolute;
     left: 7px;
@@ -3941,8 +3941,8 @@
     width: 14px;
     height: 14px;
     border-radius: 50%;
-    background: radial-gradient(circle at 35% 30%, #cfe0ff, #528bff 60%, #1d2f7a);
-    box-shadow: 0 0 8px rgba(82, 139, 255, 0.7);
+    background: radial-gradient(circle at 35% 30%, #ffe4b5, #ff8800 60%, #8a3200);
+    box-shadow: 0 0 8px rgba(255, 136, 0, 0.7);
     opacity: 0.55;
   }
   #homeOrbDot:active::after { opacity: 1; }

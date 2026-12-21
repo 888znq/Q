@@ -9,10 +9,10 @@
   "danger": "#FF3D5A",
   "text_pri": "#EEF4FF",
   "text_sec": "#93A6C8",
-            "card_stroke": "#182266",
-                        "orb_accent": "#00CC44",
-            "orb_core_light": "#D6FFE0",
-            "orb_core_mid": "#006622",
-            "orb_core_deep": "#001A08",
-            "orb_halo": "#34DC68"
-      }
+                        "card_stroke": "#182266",
+                              "orb_accent": "#A855F7",
+                  "orb_core_light": "#E9D5FF",
+                  "orb_core_mid": "#6B21A8",
+                  "orb_core_deep": "#1E0536",
+                  "orb_halo": "#C084FC"
+            }

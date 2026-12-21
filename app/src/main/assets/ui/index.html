@@ -3912,23 +3912,23 @@
       justify-content: center;
       will-change: transform;
     }
-                        #homeOrb .ho-core {
-                  width: 26%;
-                  height: 26%;
-                  border-radius: 50%;
-                  background: radial-gradient(circle at 35% 30%, #e9d5ff 0%, #a855f7 42%, #6b21a8 82%, #1e0536 100%);
-                  box-shadow: 0 0 36px 10px rgba(168, 85, 247, 0.65), inset 0 0 16px rgba(255, 255, 255, 0.35);
-              animation: hoBreath 3.2s ease-in-out infinite;
-              z-index: 2;
-            }
-            #homeOrb .ho-orbit {
-              position: absolute;
-              inset: 4%;
-              border-radius: 50%;
-                          border: 2px solid rgba(192, 132, 252, 0.55);
-                    box-shadow: 0 0 14px rgba(168, 85, 247, 0.35), inset 0 0 10px rgba(168, 85, 247, 0.2);
-              pointer-events: none;
-            }
+                                                #homeOrb .ho-core {
+                              width: 26%;
+                              height: 26%;
+                              border-radius: 50%;
+                              background: radial-gradient(circle at 35% 30%, #d4fcff 0%, #00e5ff 42%, #007a99 82%, #001f29 100%);
+                              box-shadow: 0 0 36px 10px rgba(0, 229, 255, 0.65), inset 0 0 16px rgba(255, 255, 255, 0.35);
+                          animation: hoBreath 3.2s ease-in-out infinite;
+                          z-index: 2;
+                        }
+                        #homeOrb .ho-orbit {
+                          position: absolute;
+                          inset: 4%;
+                          border-radius: 50%;
+                                      border: 2px solid rgba(77, 240, 255, 0.55);
+                                box-shadow: 0 0 14px rgba(0, 229, 255, 0.35), inset 0 0 10px rgba(0, 229, 255, 0.2);
+                          pointer-events: none;
+                        }
     #homeOrb .ho-orbit:nth-child(2) { transform: rotate(0deg) scaleY(0.34); }
     #homeOrb .ho-orbit:nth-child(3) { transform: rotate(60deg) scaleY(0.34); }
     #homeOrb .ho-orbit:nth-child(4) { transform: rotate(-60deg) scaleY(0.34); }
@@ -3939,26 +3939,26 @@
     }
     #homeOrb .ho-orbit:nth-child(3) .ho-e { animation-delay: -0.86s; }
     #homeOrb .ho-orbit:nth-child(4) .ho-e { animation-delay: -1.72s; }
-        #homeOrb .ho-e::after {
-      content: "";
-      position: absolute;
-      top: -6px;
-      left: 50%;
-      width: 12px;
-      height: 12px;
-      margin-left: -6px;
-      border-radius: 50%;
-                  background: #e9d5ff;
-            box-shadow: 0 0 12px 3px #a855f7, 0 0 24px 6px rgba(168, 85, 247, 0.75);
-    }
-    #homeOrb.on .ho-core {
-      animation-duration: 1s;
-                  box-shadow: 0 0 54px 16px rgba(168, 85, 247, 0.85), inset 0 0 20px rgba(255, 255, 255, 0.45);
-            }
-            #homeOrb.on .ho-orbit {
-              border-color: rgba(216, 180, 254, 0.85);
-              box-shadow: 0 0 20px rgba(168, 85, 247, 0.6), inset 0 0 14px rgba(168, 85, 247, 0.35);
-    }
+                #homeOrb .ho-e::after {
+          content: "";
+          position: absolute;
+          top: -6px;
+          left: 50%;
+          width: 12px;
+          height: 12px;
+          margin-left: -6px;
+          border-radius: 50%;
+                      background: #d4fcff;
+                box-shadow: 0 0 12px 3px #00e5ff, 0 0 24px 6px rgba(0, 229, 255, 0.75);
+        }
+        #homeOrb.on .ho-core {
+          animation-duration: 1s;
+                      box-shadow: 0 0 54px 16px rgba(0, 229, 255, 0.85), inset 0 0 20px rgba(255, 255, 255, 0.45);
+                }
+                #homeOrb.on .ho-orbit {
+                  border-color: rgba(128, 246, 255, 0.85);
+                  box-shadow: 0 0 20px rgba(0, 229, 255, 0.6), inset 0 0 14px rgba(0, 229, 255, 0.35);
+        }
     #homeOrb.on .ho-e { animation-duration: 0.95s; }
     #homeOrb.pulse .ho-orb { animation: hoPulse 0.35s ease-out 1; }
     @keyframes hoAtomOrbit { 0% { transform: rotate(0deg); } 100% { transform: rotate(360deg); } }
@@ -3978,18 +3978,18 @@
       -webkit-tap-highlight-color: transparent;
     }
     #homeOrbDot[hidden] { display: none !important; }
-        #homeOrbDot::after {
-      content: "";
-      position: absolute;
-      left: 7px;
-      top: 7px;
-      width: 14px;
-      height: 14px;
-      border-radius: 50%;
-                  background: radial-gradient(circle at 35% 30%, #e9d5ff, #a855f7 60%, #6b21a8);
-            box-shadow: 0 0 0 2px rgba(168, 85, 247, 0.45), 0 0 10px rgba(168, 85, 247, 0.85);
-      opacity: 0.65;
-    }
+                #homeOrbDot::after {
+          content: "";
+          position: absolute;
+          left: 7px;
+          top: 7px;
+          width: 14px;
+          height: 14px;
+          border-radius: 50%;
+                      background: radial-gradient(circle at 35% 30%, #d4fcff, #00e5ff 60%, #007a99);
+                box-shadow: 0 0 0 2px rgba(0, 229, 255, 0.45), 0 0 10px rgba(0, 229, 255, 0.85);
+          opacity: 0.65;
+        }
     #homeOrbDot:active::after { opacity: 1; }
   </style>
 

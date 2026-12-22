@@ -10,9 +10,9 @@
   "text_pri": "#EEF4FF",
   "text_sec": "#93A6C8",
                                                 "card_stroke": "#182266",
-                                          "orb_accent": "#00E5FF",
-                              "orb_core_light": "#D4FCFF",
-                              "orb_core_mid": "#007A99",
-                              "orb_core_deep": "#001F29",
-                              "orb_halo": "#4DF0FF"
+                                                                                    "orb_accent": "#FF2D2D",
+                                          "orb_core_light": "#FFD6D6",
+                                          "orb_core_mid": "#B30000",
+                                          "orb_core_deep": "#2B0000",
+                                          "orb_halo": "#FF5050"
                         }

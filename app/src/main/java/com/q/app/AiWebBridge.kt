@@ -1,0 +1,393 @@
+package com.q.app
+
+import android.annotation.SuppressLint
+import android.os.Handler
+import android.os.Looper
+import android.util.Log
+import android.webkit.JavascriptInterface
+import android.webkit.WebView
+import org.json.JSONObject
+
+class AiWebBridge(
+    private val webView: WebView,
+    private val onReadyDetected: (replyText: String) -> Unit,
+    private val onPullDetected: (specs: List<String>) -> Unit,
+    private val onPatchDetected: (rawPatch: String) -> Unit,
+    private val onNonPatchReply: (replyPreview: String) -> Unit,
+    private val onStreamProgress: (charCount: Int) -> Unit,
+    private val onBridgeError: (reason: String) -> Unit
+) {
+    companion object {
+        private const val TAG = "AiWebBridge"
+        private const val JS_IFACE = "QAiBridge"
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    @SuppressLint("JavascriptInterface")
+    fun attach() {
+        webView.addJavascriptInterface(this, JS_IFACE)
+    }
+
+    fun stopWatching() {
+        mainHandler.post {
+            webView.evaluateJavascript(
+                "try{if(window.__Q_AI_POLL){clearInterval(window.__Q_AI_POLL);window.__Q_AI_POLL=null;}}catch(e){}",
+                null
+            )
+        }
+    }
+
+    fun captureLatestFromPage() {
+        val js = """
+            (function(){
+              var TOK_SPLIT = '===' + 'SPLIT' + '===';
+              var TOK_END_PATCH = '===' + 'END_PATCH' + '===';
+              var host = (location.hostname || '').toLowerCase();
+              var sels = host.indexOf('gemini') >= 0
+                ? ['model-response', 'message-content', '.response-container-content', '.model-response-text']
+                : host.indexOf('claude') >= 0
+                  ? ['div[data-is-streaming]', '.font-claude-response', '.font-claude-message', '[data-testid="chat-message-content"]']
+                  : ['[data-message-author-role="assistant"]', 'model-response', 'article'];
+              var nodes = [];
+              for(var i=0;i<sels.length;i++){
+                var l = document.querySelectorAll(sels[i]);
+                if(l && l.length){ nodes = Array.prototype.slice.call(l); break; }
+              }
+              if(!nodes.length){
+                if(window.QAiBridge) window.QAiBridge.onError('No assistant message found on page');
+                return;
+              }
+              var latest = nodes[nodes.length - 1];
+              var raw = (latest.innerText || '').trim();
+              if(raw.indexOf(TOK_SPLIT) < 0){
+                if(window.QAiBridge) window.QAiBridge.onNonPatch(raw.slice(0, 320));
+                return;
+              }
+              var codes = latest.querySelectorAll('pre code, pre');
+              var picked = [];
+              for(var c=0;c<codes.length;c++){
+                var t = (codes[c].textContent || '').trim();
+                if(t.indexOf(TOK_SPLIT) >= 0 || t.indexOf('==== FILE:') >= 0){
+                  if(picked.indexOf(t) < 0) picked.push(t);
+                }
+              }
+              var out = picked.length ? picked.join('\n') : raw;
+              if(out.indexOf('==== FILE:') < 0){
+                var fm = raw.match(/====\s*FILE:\s*([^\n]+?)\s*====/);
+                if(fm) out = fm[0] + '\n' + out;
+              }
+              if(out.indexOf(TOK_END_PATCH) < 0) out = out + '\n' + TOK_END_PATCH;
+              if(window.QAiBridge) window.QAiBridge.onPatch(out);
+            })();
+        """.trimIndent()
+        mainHandler.post { webView.evaluateJavascript(js, null) }
+    }
+
+    fun injectAndWatch(text: String, expectMode: String) {
+        val qText = JSONObject.quote(text)
+        val qMode = JSONObject.quote(expectMode)
+        val js = """
+            (function(){
+              var PAYLOAD = $qText;
+              var MODE = $qMode;
+              var TOK_SPLIT = '===' + 'SPLIT' + '===';
+              var TOK_END_PATCH = '===' + 'END_PATCH' + '===';
+              var END_PATCH_RE = /={1,4}\s*END_PATCH\s*={1,4}/i;
+              var PULL_START_RE = /={1,4}\s*PULL\s*={1,4}/i;
+              var PULL_END_RE = /={1,4}\s*END_PULL\s*={1,4}/i;
+
+              function isVisible(el){
+                if(!el) return false;
+                var r = el.getBoundingClientRect();
+                if(r.width < 8 || r.height < 8) return false;
+                var st = window.getComputedStyle(el);
+                return st && st.display !== 'none' && st.visibility !== 'hidden' && st.opacity !== '0';
+              }
+
+              function findEditor(){
+                var sels = [
+                  'rich-textarea div.ql-editor[contenteditable="true"]',
+                  'div.ql-editor[contenteditable="true"]',
+                  'rich-textarea [contenteditable="true"]',
+                  'div.ProseMirror[contenteditable="true"]',
+                  '#prompt-textarea',
+                  'textarea#prompt-textarea',
+                  '[contenteditable="true"][role="textbox"]',
+                  '[contenteditable="true"]',
+                  'textarea'
+                ];
+                for(var i=0;i<sels.length;i++){
+                  var nodes = document.querySelectorAll(sels[i]);
+                  for(var j=nodes.length-1;j>=0;j--){
+                    if(isVisible(nodes[j])) return nodes[j];
+                  }
+                }
+                return null;
+              }
+
+              function findSendBtn(){
+                var sels = [
+                  'button.send-button',
+                  'button[data-testid="send-button"]',
+                  'button[aria-label*="Send message" i]',
+                  'button[aria-label*="Send prompt" i]',
+                  'button[aria-label="Send Message"]',
+                  'button[aria-label="Send"]',
+                  'button[aria-label*="Send" i]',
+                  'button[mattooltip*="Send" i]',
+                  'form button[type="submit"]'
+                ];
+                for(var i=0;i<sels.length;i++){
+                  var nodes = document.querySelectorAll(sels[i]);
+                  for(var j=nodes.length-1;j>=0;j--){
+                    var b = nodes[j];
+                    if(isVisible(b) && !b.disabled && b.getAttribute('aria-disabled') !== 'true'){
+                      var lbl = (b.getAttribute('aria-label') || b.innerText || '').toLowerCase();
+                      if(lbl.indexOf('stop') === -1 && lbl.indexOf('mic') === -1 && lbl.indexOf('voice') === -1){
+                        return b;
+                      }
+                    }
+                  }
+                }
+                return null;
+              }
+
+              function getAssistantNodes(){
+                var host = (location.hostname || '').toLowerCase();
+                var sels = [];
+                if(host.indexOf('gemini') >= 0){
+                  sels = ['model-response', 'message-content', '.response-container-content', '.model-response-text'];
+                } else if(host.indexOf('claude') >= 0){
+                  sels = ['div[data-is-streaming]', '.font-claude-response', '.font-claude-message', '[data-testid="chat-message-content"]'];
+                } else if(host.indexOf('chatgpt') >= 0 || host.indexOf('openai') >= 0){
+                  sels = ['[data-message-author-role="assistant"]'];
+                } else {
+                  sels = ['model-response', '[data-message-author-role="assistant"]', '.font-claude-response', 'article'];
+                }
+                for(var i=0;i<sels.length;i++){
+                  var list = document.querySelectorAll(sels[i]);
+                  if(list && list.length) return Array.prototype.slice.call(list);
+                }
+                return [];
+              }
+
+              function isGenerating(){
+                var stopSels = [
+                  'button[aria-label*="Stop" i]',
+                  'button[data-testid="stop-button"]',
+                  '[data-is-streaming="true"]',
+                  'mat-progress-spinner',
+                  '.stop-icon'
+                ];
+                for(var i=0;i<stopSels.length;i++){
+                  var el = document.querySelector(stopSels[i]);
+                  if(el && isVisible(el)) return true;
+                }
+                return false;
+              }
+
+              function extractBestPatch(node){
+                var raw = (node && node.innerText) ? node.innerText : '';
+                if(raw.indexOf(TOK_SPLIT) < 0) return '';
+                var codes = node.querySelectorAll('pre code, pre');
+                var picked = [];
+                for(var i=0;i<codes.length;i++){
+                  var t = (codes[i].textContent || '').trim();
+                  if(t.indexOf(TOK_SPLIT) >= 0 || t.indexOf('==== FILE:') >= 0){
+                    if(picked.indexOf(t) < 0) picked.push(t);
+                  }
+                }
+                var out = picked.length ? picked.join('\n') : raw;
+                if(out.indexOf('==== FILE:') < 0){
+                  var fm = raw.match(/====\s*FILE:\s*([^\n]+?)\s*====/);
+                  if(fm) out = fm[0] + '\n' + out;
+                }
+                if(out.indexOf(TOK_END_PATCH) < 0){
+                  out = out + '\n' + TOK_END_PATCH;
+                }
+                return out;
+              }
+
+              var ed = findEditor();
+              if(!ed){
+                if(window.QAiBridge) window.QAiBridge.onError('AI input box not found (log in or wait for page load)');
+                return;
+              }
+
+              var baseNodes = getAssistantNodes();
+              var baseCount = baseNodes.length;
+              var baseLastText = baseCount ? (baseNodes[baseCount - 1].innerText || '') : '';
+
+              ed.focus();
+              if(ed.tagName === 'TEXTAREA' || ed.tagName === 'INPUT'){
+                var proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+                if(proto && proto.set) proto.set.call(ed, PAYLOAD);
+                else ed.value = PAYLOAD;
+                ed.dispatchEvent(new Event('input', {bubbles:true}));
+                ed.dispatchEvent(new Event('change', {bubbles:true}));
+              } else {
+                try {
+                  ed.textContent = PAYLOAD;
+                  ed.dispatchEvent(new InputEvent('input', {bubbles:true, data:PAYLOAD, inputType:'insertText'}));
+                } catch(eIns){
+                  ed.textContent = PAYLOAD;
+                  ed.dispatchEvent(new Event('input', {bubbles:true}));
+                }
+              }
+
+              function clickSendAttempt(tries){
+                var btn = findSendBtn();
+                if(btn){
+                  if(window.QAiBridge) window.QAiBridge.onDebug('Clicked Send (' + (btn.getAttribute('aria-label') || btn.tagName) + '), watching ' + MODE + ' (base=' + baseCount + ')');
+                  btn.click();
+                  startWatcher();
+                  return;
+                }
+                if(tries > 0){
+                  setTimeout(function(){ clickSendAttempt(tries - 1); }, 220);
+                } else {
+                  if(window.QAiBridge) window.QAiBridge.onDebug('Send btn not found; sent Enter key, watching ' + MODE);
+                  ed.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true}));
+                  startWatcher();
+                }
+              }
+
+              function startWatcher(){
+                if(window.__Q_AI_POLL){ clearInterval(window.__Q_AI_POLL); window.__Q_AI_POLL = null; }
+                var startedAt = Date.now();
+                var lastLen = 0;
+                var stableTicks = 0;
+                var loggedFirstChunk = false;
+                var done = false;
+
+                window.__Q_AI_POLL = setInterval(function(){
+                  if(done) return;
+                  var elapsed = Date.now() - startedAt;
+                  if(elapsed > 180000){
+                    clearInterval(window.__Q_AI_POLL);
+                    window.__Q_AI_POLL = null;
+                    if(window.QAiBridge) window.QAiBridge.onError('AI response timed out (3m)');
+                    return;
+                  }
+
+                  var nodes = getAssistantNodes();
+                  if(!nodes.length) return;
+                  var latest = nodes[nodes.length - 1];
+                  var txt = (latest.innerText || '').trim();
+                  if(!txt) return;
+                  if(nodes.length <= baseCount && txt === baseLastText) return;
+
+                  if(!loggedFirstChunk && txt.length > 15){
+                    loggedFirstChunk = true;
+                    if(window.QAiBridge) window.QAiBridge.onDebug('Stream started (nodes=' + nodes.length + ', len=' + txt.length + ')');
+                  }
+
+                  if(txt.length !== lastLen){
+                    lastLen = txt.length;
+                    stableTicks = 0;
+                    if(window.QAiBridge) window.QAiBridge.onStream(lastLen);
+                  } else {
+                    stableTicks++;
+                  }
+
+                  var busy = isGenerating();
+                  if(MODE === 'READY'){
+                    if(/\bREADY\b/i.test(txt) && (!busy || stableTicks >= 2)){
+                      done = true;
+                      clearInterval(window.__Q_AI_POLL);
+                      window.__Q_AI_POLL = null;
+                      if(window.QAiBridge) window.QAiBridge.onReady(txt.slice(0, 400));
+                    }
+                    return;
+                  }
+
+                  var splitPos = txt.indexOf(TOK_SPLIT);
+                  var hasExplicitEndPatch = splitPos >= 0 && END_PATCH_RE.test(txt.slice(splitPos));
+                  var hasSettledPatch = splitPos >= 0 && !busy && stableTicks >= 3;
+
+                  if((hasExplicitEndPatch && (!busy || stableTicks >= 2)) || hasSettledPatch){
+                    var patchBody = extractBestPatch(latest);
+                    if(patchBody && patchBody.indexOf(TOK_SPLIT) >= 0){
+                      done = true;
+                      clearInterval(window.__Q_AI_POLL);
+                      window.__Q_AI_POLL = null;
+                      if(window.QAiBridge) window.QAiBridge.onDebug('Patch matched (explicitEnd=' + hasExplicitEndPatch + ', len=' + patchBody.length + ')');
+                      if(window.QAiBridge) window.QAiBridge.onPatch(patchBody);
+                    }
+                    return;
+                  }
+
+                  var pStartM = PULL_START_RE.exec(txt);
+                  var pEndM = pStartM ? PULL_END_RE.exec(txt.slice(pStartM.index + pStartM[0].length)) : null;
+                  if(pStartM && pEndM && splitPos < 0 && (!busy || stableTicks >= 2)){
+                    var pullBody = txt.slice(pStartM.index + pStartM[0].length, pStartM.index + pStartM[0].length + pEndM.index).trim();
+                    done = true;
+                    clearInterval(window.__Q_AI_POLL);
+                    window.__Q_AI_POLL = null;
+                    if(window.QAiBridge) window.QAiBridge.onPull(pullBody);
+                    return;
+                  }
+
+                  // Release cleanly if AI finished replying without emitting a patch or PULL
+                  var looksThinking = txt.length < 36 || /^(gemini said\s*)?(thinking|searching|analyzing|loading|show thinking)/i.test(txt);
+                  if(!busy && stableTicks >= 6 && elapsed > 8000 && !looksThinking){
+                    done = true;
+                    clearInterval(window.__Q_AI_POLL);
+                    window.__Q_AI_POLL = null;
+                    if(window.QAiBridge) window.QAiBridge.onDebug('Settled non-patch reply (' + txt.length + 'c): ' + txt.slice(0, 140).replace(/\s+/g, ' '));
+                    if(window.QAiBridge) window.QAiBridge.onNonPatch(txt.slice(0, 280));
+                  }
+                }, 650);
+              }
+
+              setTimeout(function(){ clickSendAttempt(6); }, 250);
+            })();
+        """.trimIndent()
+
+        mainHandler.post { webView.evaluateJavascript(js, null) }
+    }
+
+    @JavascriptInterface
+    fun onReady(reply: String) {
+        Log.d(TAG, "AI READY captured (${reply.length} chars)")
+        mainHandler.post { onReadyDetected(reply) }
+    }
+
+    @JavascriptInterface
+    fun onPull(rawSpecs: String) {
+        val specs = rawSpecs.lines()
+            .map { it.trim().removePrefix("-").removePrefix("*").trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("```") }
+        Log.d(TAG, "AI PULL captured: $specs")
+        mainHandler.post { onPullDetected(specs) }
+    }
+
+    @JavascriptInterface
+    fun onPatch(rawPatch: String) {
+        Log.d(TAG, "AI PATCH captured (${rawPatch.length} chars)")
+        mainHandler.post { onPatchDetected(rawPatch) }
+    }
+
+    @JavascriptInterface
+    fun onNonPatch(preview: String) {
+        Log.w(TAG, "AI replied without patch: ${preview.replace('\n', ' ').take(160)}")
+        mainHandler.post { onNonPatchReply(preview) }
+    }
+
+    @JavascriptInterface
+    fun onStream(charCount: Int) {
+        mainHandler.post { onStreamProgress(charCount) }
+    }
+
+    @JavascriptInterface
+    fun onDebug(msg: String) {
+        Log.d(TAG, msg)
+    }
+
+    @JavascriptInterface
+    fun onError(reason: String) {
+        Log.w(TAG, "AI Bridge error: $reason")
+        mainHandler.post { onBridgeError(reason) }
+    }
+}

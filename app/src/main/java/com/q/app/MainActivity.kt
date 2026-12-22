@@ -1,287 +1,1074 @@
 package com.q.app
 
 import android.Manifest
-import android.animation.ObjectAnimator
-import android.animation.PropertyValuesHolder
-import android.animation.ValueAnimator
+import android.annotation.SuppressLint
+import android.content.pm.PackageManager
 import android.app.Activity
-import android.app.ActivityManager
 import android.app.AlertDialog
 import android.content.Context
-import android.content.Intent
-import android.content.IntentFilter
-import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
-import android.os.BatteryManager
-import android.os.Build
+import android.net.Uri
+import android.net.http.SslError
 import android.os.Bundle
-import android.os.Environment
 import android.os.Handler
 import android.os.Looper
-import android.os.StatFs
-import android.text.Editable
+import android.os.SystemClock
+import android.text.InputType
 import android.text.TextUtils
-import android.text.TextWatcher
 import android.view.Gravity
+import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
+import android.view.inputmethod.EditorInfo
+import android.webkit.CookieManager
+import android.webkit.PermissionRequest
+import android.webkit.SslErrorHandler
+import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
+import android.webkit.WebStorage
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
-import androidx.core.content.ContextCompat
-import com.q.app.fastvoice.ActionSpec
-import com.q.app.fastvoice.CommandRecord
-import com.q.app.fastvoice.CommandRegistry
-import com.q.app.fastvoice.CommandRouter
-import com.q.app.fastvoice.FastVoiceService
-import com.q.app.fastvoice.GeminiLearnerService
-import com.q.app.fastvoice.GeminiLiveVoiceSession
-import com.q.app.fastvoice.GeminiMultiTaskBench
-import com.q.app.fastvoice.TeachOverlayController
-import com.q.app.fastvoice.TwoStepCommands
-import com.q.app.fastvoice.TwoStepItem
-import com.q.app.fastvoice.TwoStepKind
-import com.q.app.projectq.QAutoUpdater
-import com.q.app.projectq.QHotTheme
-import com.q.app.projectq.QDock
-import com.q.app.ui.ArmedOrbView
-import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Calendar
-import java.util.Date
-import java.util.Locale
-import java.util.TimeZone
-import java.util.concurrent.Executors
+import kotlin.math.abs
 
-/**
- * 2-Step Commands control surface with live zero-training voice triggering.
- */
 class MainActivity : Activity() {
 
     companion object {
-        private val BG get() = QHotTheme.bg
-        private val SURFACE get() = QHotTheme.surface
-        private val ROW_ALT get() = QHotTheme.rowAlt
-        private val ACCENT get() = QHotTheme.accent
-        private val GREEN get() = QHotTheme.green
-        private val OFF_BG get() = QHotTheme.offBg
-        private val WARN get() = QHotTheme.warn
-        private val DANGER get() = QHotTheme.danger
-        private val TEXT_PRI get() = QHotTheme.textPri
-        private val TEXT_SEC get() = QHotTheme.textSec
+        private const val PREFS_NAME = "q_cutter_workspace_v1"
+        private const val KEY_SPLIT_RATIO = "split_ratio"
+        private const val KEY_TOP_URL = "top_url"
+        private const val KEY_BOTTOM_URL = "bottom_url"
+        private const val KEY_TOP_ZOOM = "top_zoom_pct"
+        private const val KEY_BOTTOM_ZOOM = "bottom_zoom_pct"
+
+        private const val DEFAULT_TOP_URL = "https://fftbot-8edi.onrender.com/"
+        private const val ALT_TOP_URL = "https://fftbot-8edi.onrender.com/"
+        private const val DEFAULT_BOTTOM_URL = "https://gemini.google.com"
+        const val DEFAULT_LIVE_MODEL = Gemini4LiveConfig.DEFAULT_MODEL
+
+        private const val MIN_ZOOM_PCT = 40
+        private const val MAX_ZOOM_PCT = 200
+        private const val REQ_RECORD_AUDIO = 401
+        private val GEMINI_API_KEY: String get() = QKey.value
     }
-
-    private var dp = 1f
-    private val execPool = Executors.newSingleThreadExecutor { r ->
-        Thread(r, "AllTasksExec").apply { isDaemon = true }
-    }
-
-    private data class RoutineEntry(val key: String, val label: String)
-
-    private val routineItems = listOf(
-        RoutineEntry("hydrate", "Hydrate"),
-        RoutineEntry("face_wash", "Face wash"),
-        RoutineEntry("face_wipe", "Face wipe"),
-        RoutineEntry("cook", "Cooking"),
-        RoutineEntry("trade", "Trading"),
-        RoutineEntry("sleep", "Sleep")
-    )
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private val istZone = TimeZone.getTimeZone("Asia/Kolkata")
-    private val timeFmt = SimpleDateFormat("HHmmss", Locale.US)
-    private val dayFmt = SimpleDateFormat("EEEE", Locale.ENGLISH)
-    private val dateFmt = SimpleDateFormat("dd - MMMM - yyyy", Locale.ENGLISH)
-    private val dayKeyFmt = SimpleDateFormat("yyyy-MM-dd", Locale.US)
+    private var dp = 1f
 
-    private var twoStepItems: List<TwoStepItem> = emptyList()
-    private var multiStepTasks: List<CommandRecord> = emptyList()
-    private var searchQuery = ""
-    private var lastSeenExecSeq = -1L
-    private var showingSettings = false
-    private var routineLocked = false
-    private val routineDone = LinkedHashMap<String, Boolean>()
-    @Volatile private var cachedShizukuReady = false
-    private var orb: ArmedOrbView? = null
-    private var qDock: QDock? = null
+    private var splitRatio = 46f
+    private var topZoomPct = 100
+    private var bottomZoomPct = 100
 
-    private var pausedTheme: Int? = null
-    private var askedShizuku = false
+    private var sessionReady = false
+    private var micMode = false
+    private var liveVoice: GeminiLiveVoice? = null
+    private var topHadError = false
+    private var flashHideRunnable: Runnable? = null
+    private var topStatusHideRunnable: Runnable? = null
 
-    private fun themeSignature(): Int = with(QHotTheme) {
-        listOf(bg, surface, rowAlt, accent, green, offBg, warn, danger, textPri, textSec, cardStroke,
-            orbAccent, orbCoreLight, orbCoreMid, orbCoreDeep, orbHalo).hashCode()
-    }
+    private lateinit var workspace: LinearLayout
+    private lateinit var topPane: FrameLayout
+    private lateinit var bottomPane: LinearLayout
+    private lateinit var topWebView: WebView
+    private lateinit var bottomWebView: WebView
+    private lateinit var topStatusPill: TextView
+    private lateinit var splitterHandle: View
+    private lateinit var urlInput: EditText
+    private lateinit var loopFill: View
+    private lateinit var barPrompt: EditText
+    private lateinit var btnMic: Button
+    private lateinit var btnPayload: Button
+    private lateinit var btnShot: Button
 
-    private fun askShizukuPermission() {
-        runCatching {
-            if (!askedShizuku && rikka.shizuku.Shizuku.pingBinder() &&
-                rikka.shizuku.Shizuku.checkSelfPermission() != android.content.pm.PackageManager.PERMISSION_GRANTED
-            ) {
-                askedShizuku = true
-                rikka.shizuku.Shizuku.requestPermission(104)
-            }
-        }
-    }
+    private lateinit var flashLayer: FrameLayout
+    private lateinit var flashBox: LinearLayout
+    private lateinit var flashTitle: TextView
+    private lateinit var flashSub: TextView
 
-    private val hotThemeListener: (Boolean) -> Unit = { layoutChanged ->
-        runOnUiThread {
-            orb?.applyHotTheme()
-            if (layoutChanged && !isFinishing && !isDestroyed) {
-                recreate()
-            }
-        }
-    }
-
-    private val registryListener: () -> Unit = {
-        runOnUiThread {
-            refreshSavedMultiStepList()
-            updateSummary()
-            if (showingSettings) renderList()
-        }
-    }
-
-    private val clockTicker = object : Runnable {
-        override fun run() {
-            updateClockAndTelemetry()
-            val delayMs = (1000L - (System.currentTimeMillis() % 1000L)).coerceIn(80L, 1000L)
-            mainHandler.postDelayed(this, delayMs)
-        }
-    }
-
-    private lateinit var homeView: LinearLayout
-    private lateinit var settingsView: LinearLayout
-    private lateinit var dashTimeView: TextView
-    private lateinit var dashDayView: TextView
-    private lateinit var dashDateView: TextView
-    private lateinit var dashBatValue: TextView
-    private lateinit var dashBatSub: TextView
-    private lateinit var dashBatFillGreen: View
-    private lateinit var dashBatFillRed: View
-    private lateinit var dashNetValue: TextView
-    private lateinit var dashNetSub: TextView
-    private lateinit var dashEngineBadge: TextView
-    private lateinit var dashTasksCount: TextView
-    private lateinit var dashRamValue: TextView
-    private lateinit var dashRamSub: TextView
-    private lateinit var dashRamFillGreen: View
-    private lateinit var dashRamFillRed: View
-    private lateinit var dashCpuValue: TextView
-    private lateinit var dashCpuSub: TextView
-    private lateinit var dashCpuFillGreen: View
-    private lateinit var dashCpuFillRed: View
-    private lateinit var dashTradeState: TextView
-    private lateinit var dashTradeCountdown: TextView
-    private lateinit var dashTradeSub: TextView
-    private lateinit var dashTradeFillGreen: View
-    private lateinit var dashTradeFillRed: View
-    private lateinit var dashRoutineCount: TextView
-    private lateinit var dashRoutineLockBtn: Button
-    private lateinit var dashRoutineFillGreen: View
-    private lateinit var dashRoutineFillRed: View
-    private lateinit var dashRoutineGrid: LinearLayout
-    private lateinit var dashHeardLine: TextView
-    private lateinit var dashResultLine: TextView
-
-    private lateinit var btnVoiceToggle: Button
-    private lateinit var summaryLine: TextView
-    private lateinit var heardLine: TextView
-    private lateinit var resultLine: TextView
-    private lateinit var listContainer: LinearLayout
-
+    @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
+    @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (PermGateActivity.gate(this)) return
+        QKey.load(applicationContext)
         dp = resources.displayMetrics.density
 
-        QHotTheme.init(applicationContext)
-        com.q.app.projectq.QHotUi.attach(this)
-        buildLayout()
-        ensureMicAndStartVoice()
-        QAutoUpdater.start(applicationContext)
-        if (intent?.getBooleanExtra("ota_reopened", false) == true) {
-            QAutoUpdater.notifyReopened(this)
+        window.statusBarColor = Color.parseColor("#000000")
+        window.navigationBarColor = Color.parseColor("#050811")
+        WebView.setWebContentsDebuggingEnabled(true)
+
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        splitRatio = prefs.getFloat(KEY_SPLIT_RATIO, 46f).coerceIn(12f, 88f)
+        topZoomPct = prefs.getInt(KEY_TOP_ZOOM, 100).coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
+        bottomZoomPct = prefs.getInt(KEY_BOTTOM_ZOOM, 100).coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
+
+        val rawTopUrl = prefs.getString(KEY_TOP_URL, DEFAULT_TOP_URL) ?: DEFAULT_TOP_URL
+        val savedTopUrl = if (rawTopUrl.contains("fftbot-8edi.onrender.com", ignoreCase = true)) {
+            prefs.edit().putString(KEY_TOP_URL, DEFAULT_TOP_URL).apply()
+            DEFAULT_TOP_URL
+        } else {
+            rawTopUrl
+        }
+        val savedBottomUrl = prefs.getString(KEY_BOTTOM_URL, DEFAULT_BOTTOM_URL) ?: DEFAULT_BOTTOM_URL
+
+        val root = ZoomObservingFrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#000000"))
+            fitsSystemWindows = true
         }
 
-        execPool.execute {
-            CommandRegistry.init(this)
-            GeminiLearnerService.init(this)
-            val loaded = TwoStepCommands.fetchAll(this)
-            val shiz = TwoStepCommands.isShizukuReady()
-            runOnUiThread {
-                twoStepItems = loaded
-                refreshSavedMultiStepList()
-                cachedShizukuReady = shiz
-                CommandRegistry.addListener(registryListener)
-                TeachOverlayController.attach(this)
-                updateSummary()
-                if (showingSettings) renderList()
+        val appCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        // ---- 1. Split Workspace (Top Render WebView + Splitter + Bottom AI WebView) ----
+        workspace = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            clipChildren = false
+            clipToPadding = false
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+
+        // Top Pane: Live Render Bot WebView (wall-fitting reflow pinch zoom)
+        topPane = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#000000"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                splitRatio
+            )
+        }
+        topWebView = WebView(this).apply {
+            setBackgroundColor(Color.parseColor("#000000"))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+            configureWebView(this, isBottomAi = false)
+            attachReflowPinchZoom(this, isTop = true)
+        }
+        topPane.addView(topWebView)
+
+        topStatusPill = TextView(this).apply {
+            text = "LOADING RENDER..."
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#00F5D4"))
+            background = roundedBg("#DD050814", "#00F5D4", 99f)
+            setPadding(px(12), px(4), px(12), px(4))
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                topMargin = px(6)
+                marginStart = px(10)
+                marginEnd = px(10)
+            }
+            setOnClickListener { showTopUrlDialog() }
+        }
+        topPane.addView(topStatusPill)
+        workspace.addView(topPane)
+
+        // Adjustable Edge-to-Edge Thin Line Splitter (2dp visual, 16dp invisible grab zone)
+        val lineH = px(2)
+        val hitPad = px(7)
+        val splitterBar = FrameLayout(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
+            translationZ = 12f * dp
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                lineH + hitPad * 2
+            ).apply {
+                topMargin = -hitPad
+                bottomMargin = -hitPad
             }
         }
+        splitterHandle = View(this).apply {
+            setBackgroundColor(Color.parseColor("#334155"))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                lineH,
+                Gravity.CENTER
+            )
+        }
+        splitterBar.addView(splitterHandle)
+        wireSplitterTouch(splitterBar)
+        workspace.addView(splitterBar)
 
-        GeminiLearnerService.onSessionUpdated = { _, status ->
-            runOnUiThread {
-                updateLiveStatus()
-                if (showingSettings) {
-                    resultLine.text = status
-                    refreshSavedMultiStepList()
-                    renderList()
+        // Bottom Pane: Real AI WebView (wall-fitting reflow pinch zoom) + URL/Logout Bar + 3dp Progress Strip
+        bottomPane = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#05070D"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                100f - splitRatio
+            )
+        }
+
+        bottomWebView = WebView(this).apply {
+            setBackgroundColor(Color.parseColor("#05070D"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+            configureWebView(this, isBottomAi = true)
+            attachReflowPinchZoom(this, isTop = false)
+        }
+        bottomPane.addView(bottomWebView)
+
+        // AI URL Bar + Go (Long-press for AI presets) + Logout
+        val urlBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#070A13"))
+            setPadding(px(6), px(5), px(6), px(5))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        urlInput = EditText(this).apply {
+            setText(savedBottomUrl)
+            hint = "https://gemini.google.com"
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.parseColor("#E2E8F0"))
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            imeOptions = EditorInfo.IME_ACTION_GO
+            background = roundedBg("#0B1020", "#1E293B", 8f)
+            setPadding(px(10), px(6), px(10), px(6))
+            layoutParams = LinearLayout.LayoutParams(0, px(34), 1f).apply {
+                marginEnd = px(6)
+            }
+            setOnEditorActionListener { _, actionId, event ->
+                if (actionId == EditorInfo.IME_ACTION_GO ||
+                    actionId == EditorInfo.IME_ACTION_DONE ||
+                    (event?.keyCode == KeyEvent.KEYCODE_ENTER && event.action == KeyEvent.ACTION_DOWN)
+                ) {
+                    loadBottomUrl(text.toString())
+                    true
+                } else false
+            }
+        }
+        urlBar.addView(urlInput)
+
+        val btnGo = makeBarActionBtn("Go", "#E9D5FF", "#241440", "#7C3AED", 12) {
+            loadBottomUrl(urlInput.text.toString())
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                px(34)
+            ).apply { marginEnd = px(6) }
+            setOnLongClickListener {
+                showAiPresetDialog()
+                true
+            }
+        }
+        urlBar.addView(btnGo)
+
+        val btnLogout = makeBarActionBtn("\uD83E\uDDF9 Logout", "#E9D5FF", "#241440", "#7C3AED", 10) {
+            logoutCurrentAi(wipeAllCookies = false)
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                px(34)
+            )
+            setOnLongClickListener {
+                logoutCurrentAi(wipeAllCookies = true)
+                true
+            }
+        }
+        urlBar.addView(btnLogout)
+        urlBar.visibility = View.GONE
+        bottomPane.addView(urlBar)
+
+        // 3dp Thin Patching Loop Progress Strip
+        val loopStrip = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#0B1120"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                px(3)
+            )
+        }
+        loopFill = View(this).apply {
+            setBackgroundColor(Color.parseColor("#00F5D4"))
+            layoutParams = FrameLayout.LayoutParams(0, FrameLayout.LayoutParams.MATCH_PARENT)
+        }
+        loopStrip.addView(loopFill)
+        bottomPane.addView(loopStrip)
+
+        workspace.addView(bottomPane)
+        appCol.addView(workspace)
+
+        // ---- 2. Bottom Control Bar: [Prompt Box] [Pencil/Mic] [Red/Cyan ▲] [Leaf] ----
+        val bottomBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#050811"))
+            setPadding(px(6), px(5), px(6), px(5))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                px(44)
+            )
+        }
+
+        barPrompt = EditText(this).apply {
+            hint = "Write prompt..."
+            setHintTextColor(Color.parseColor("#64748B"))
+            setTextColor(Color.parseColor("#F8FAFC"))
+            textSize = 12f
+            isSingleLine = true
+            imeOptions = EditorInfo.IME_ACTION_SEND
+            background = roundedBg("#0D1322", "#334155", 10f)
+            setPadding(px(12), px(4), px(12), px(4))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f).apply {
+                marginEnd = px(6)
+            }
+            setOnFocusChangeListener { _, hasFocus ->
+                if (hasFocus && micMode) {
+                    liveVoice?.stop()
+                    micMode = false
+                    syncMicBtn()
                 }
             }
         }
+        bottomBar.addView(barPrompt)
 
-        lastSeenExecSeq = FastVoiceService.execSeq.get()
-        FastVoiceService.onUiUpdate = {
-            runOnUiThread {
-                updateLiveStatus()
-                val curSeq = FastVoiceService.execSeq.get()
-                if (curSeq != lastSeenExecSeq) {
-                    lastSeenExecSeq = curSeq
-                    orb?.fire()
-                    if (showingSettings) {
-                        window.decorView.postDelayed({ renderList() }, 200L)
+        val btnGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.35f)
+        }
+
+        btnMic = makeEqualControlBtn("\u270E", "#E2E8F0", "#111827", "#334155") {
+            toggleGeminiVoice()
+        }
+        btnPayload = makeEqualControlBtn("\u25B2", "#FFFFFF", "#FF2E5B", "#FF2E5B") {
+            if (!sessionReady) {
+                flash("STEP 1 GATE (RED \u25B2)", "Next patch wires DEV_HUB init -> READY", "red")
+            } else {
+                flash("PAYLOAD READY (CYAN \u25B2)", "Next patch injects 3-in-1 into AI WebView", "cyan")
+            }
+        }
+        btnShot = makeEqualControlBtn("\uD83C\uDF43", "#E9D5FF", "#241440", "#7C3AED") {
+            flash("SCREENSHOT HOOK", "Next patch captures live top pane bitmap", "purple")
+        }.apply {
+            (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
+        }
+
+        btnGroup.addView(btnMic)
+        btnGroup.addView(btnPayload)
+        btnGroup.addView(btnShot)
+        btnShot.tag = "q_shot"
+        (btnShot.layoutParams as? LinearLayout.LayoutParams)?.marginEnd = px(4)
+
+        var aiProviderIdx = BottomBarIcons.indexForUrl(savedBottomUrl)
+        val btnAiToggle = BottomBarIcons.makeAiToggleButton(this, dp, aiProviderIdx) { aiBtn ->
+            aiProviderIdx = (aiProviderIdx + 1) % BottomBarIcons.PROVIDERS.size
+            val next = BottomBarIcons.PROVIDERS[aiProviderIdx]
+            BottomBarIcons.applyAiVisual(aiBtn, aiProviderIdx, dp)
+            loadBottomUrl(next.url)
+            PatchOrchestrator.onAiProviderSwitched()
+            flash(next.name.uppercase(), next.url, next.tone)
+        }
+        btnAiToggle.setOnLongClickListener {
+            bottomWebView.reload()
+            flash("AI RELOADING", BottomBarIcons.PROVIDERS[aiProviderIdx].name, "cyan")
+            true
+        }
+        val btnLogoutIcon = BottomBarIcons.makeLogoutIconButton(
+            this,
+            dp,
+            onTap = { btnLogout.performClick() },
+            onHold = { btnLogout.performLongClick() }
+        )
+        btnGroup.addView(btnAiToggle)
+        btnGroup.addView(btnLogoutIcon)
+        bottomBar.addView(btnGroup)
+
+        appCol.addView(bottomBar)
+        root.addView(appCol)
+
+        // ---- 3. Non-Blocking Top Flash Confirmation Pill ----
+        flashLayer = FrameLayout(this).apply {
+            visibility = View.GONE
+            isClickable = false
+            isFocusable = false
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        flashBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(px(16), px(7), px(16), px(7))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                topMargin = px(12)
+            }
+        }
+        flashTitle = TextView(this).apply {
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+        }
+        flashSub = TextView(this).apply {
+            textSize = 10f
+            setTextColor(Color.parseColor("#E2E8F0"))
+            gravity = Gravity.CENTER
+        }
+        flashBox.addView(flashTitle)
+        flashBox.addView(flashSub)
+        flashLayer.addView(flashBox)
+        root.addView(flashLayer)
+
+        BottomBarZoomSync.attach(this, root, bottomWebView, bottomBar, dp)
+        PatchOrchestrator.attach(
+            activity = this,
+            topWebView = topWebView,
+            bottomWebView = bottomWebView,
+            loopFill = loopFill,
+            barPrompt = barPrompt,
+            btnPayload = btnPayload,
+            dp = dp,
+            onFlash = { t, s, c -> flash(t, s, c) }
+        )
+        setContentView(root)
+        PaneSwitcher.attach(this, topWebView, bottomWebView)
+        syncMicBtn()
+        syncPayloadBtn()
+
+        // Load real endpoints into Top and Bottom WebViews
+        showTopStatus("LOADING ${shortHost(savedTopUrl)}...", isError = false, autoHideMs = 0L)
+        topWebView.loadUrl(savedTopUrl)
+        bottomWebView.loadUrl(savedBottomUrl)
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachReflowPinchZoom(wv: WebView, isTop: Boolean) {
+        var pinchActive = false
+        var ignoreUntilUp = false
+        var dispatchingCancel = false
+        var floatZoom = (if (isTop) topZoomPct else bottomZoomPct).toFloat()
+        var lastApplyMs = 0L
+
+        val detector = ScaleGestureDetector(
+            this,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
+                    pinchActive = true
+                    ignoreUntilUp = true
+                    floatZoom = (if (isTop) topZoomPct else bottomZoomPct).toFloat()
+                    lastApplyMs = 0L
+
+                    val now = SystemClock.uptimeMillis()
+                    val cancelEv = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
+                    dispatchingCancel = true
+                    wv.onTouchEvent(cancelEv)
+                    dispatchingCancel = false
+                    cancelEv.recycle()
+                    return true
+                }
+
+                override fun onScale(d: ScaleGestureDetector): Boolean {
+                    val factor = d.scaleFactor
+                    if (!factor.isFinite() || factor <= 0f) return false
+
+                    floatZoom = (floatZoom * factor).coerceIn(MIN_ZOOM_PCT.toFloat(), MAX_ZOOM_PCT.toFloat())
+                    val pct = floatZoom.toInt()
+                    val now = SystemClock.uptimeMillis()
+                    if (now - lastApplyMs >= 28L) {
+                        lastApplyMs = now
+                        applyReflowZoom(isTop, pct, persist = false, notifyResize = false)
+                        flash(
+                            if (isTop) "TOP ZOOM $pct%" else "AI ZOOM $pct%",
+                            "",
+                            if (isTop) "cyan" else "purple",
+                            durationMs = 550L
+                        )
                     }
+                    return true
+                }
+
+                override fun onScaleEnd(d: ScaleGestureDetector) {
+                    val rawPct = floatZoom.toInt().coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
+                    val finalPct = if (rawPct in 97..103) 100 else rawPct
+                    applyReflowZoom(isTop, finalPct, persist = true, notifyResize = true)
+                    flash(
+                        if (isTop) "TOP ZOOM $finalPct%" else "AI ZOOM $finalPct%",
+                        if (finalPct == 100) "Default fit" else "Auto-fit to pane width",
+                        if (isTop) "cyan" else "purple",
+                        durationMs = 800L
+                    )
+                    pinchActive = false
+                }
+            }
+        )
+
+        wv.setOnTouchListener { view, event ->
+            if (dispatchingCancel) return@setOnTouchListener false
+            if (event.pointerCount >= 2) {
+                view.parent?.requestDisallowInterceptTouchEvent(true)
+            }
+            detector.onTouchEvent(event)
+            val consume = pinchActive || ignoreUntilUp || event.pointerCount >= 2
+            if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                pinchActive = false
+                ignoreUntilUp = false
+            }
+            consume
+        }
+    }
+
+    private fun applyReflowZoom(isTop: Boolean, pct: Int, persist: Boolean, notifyResize: Boolean) {
+        val clamped = pct.coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
+        if (isTop) {
+            topZoomPct = clamped
+        } else {
+            bottomZoomPct = clamped
+        }
+
+        val wv = if (isTop) topWebView else bottomWebView
+        val zoomVal = if (clamped == 100) "''" else "($clamped/100)"
+        val overflowVal = if (clamped == 100) "''" else "'clip'"
+        val resizeJs = if (notifyResize) "window.dispatchEvent(new Event('resize'));" else ""
+        val js = "(function(){" +
+            "var r=document.documentElement;" +
+            "if(r){r.style.zoom=$zoomVal;r.style.overflowX=$overflowVal;}" +
+            "if(window.scrollX){window.scrollTo(0,window.scrollY);}" +
+            resizeJs +
+            "})();"
+        wv.evaluateJavascript(js, null)
+
+        if (persist) {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt(if (isTop) KEY_TOP_ZOOM else KEY_BOTTOM_ZOOM, clamped)
+                .apply()
+        }
+    }
+
+    @SuppressLint("SetJavaScriptEnabled")
+    private fun configureWebView(wv: WebView, isBottomAi: Boolean) {
+        wv.settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            allowFileAccess = true
+            mediaPlaybackRequiresUserGesture = false
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            cacheMode = WebSettings.LOAD_DEFAULT
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            // Disable optical magnification so two-finger pinch drives layout reflow zoom cleanly
+            setSupportZoom(false)
+            builtInZoomControls = false
+            displayZoomControls = false
+            javaScriptCanOpenWindowsAutomatically = true
+            setSupportMultipleWindows(false)
+            userAgentString = cleanChromeUserAgent()
+        }
+
+        CookieManager.getInstance().apply {
+            setAcceptCookie(true)
+            setAcceptThirdPartyCookies(wv, true)
+        }
+
+        wv.webChromeClient = object : WebChromeClient() {
+            override fun onPermissionRequest(request: PermissionRequest?) {
+                request?.let {
+                    mainHandler.post { runCatching { it.grant(it.resources) } }
+                }
+            }
+
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                super.onProgressChanged(view, newProgress)
+                if (!isBottomAi && !topHadError && newProgress in 1..99) {
+                    showTopStatus("LOADING $newProgress% \u00B7 ${shortHost(view?.url)}", isError = false, autoHideMs = 0L)
+                }
+            }
+        }
+
+        wv.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
+                val url = request?.url?.toString() ?: return false
+                return !(url.startsWith("http://") || url.startsWith("https://"))
+            }
+
+            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                super.onPageStarted(view, url, favicon)
+                if (!isBottomAi) {
+                    topHadError = false
+                    showTopStatus("CONNECTING ${shortHost(url)}...", isError = false, autoHideMs = 0L)
+                } else if (!url.isNullOrBlank() && !urlInput.hasFocus()) {
+                    urlInput.setText(url)
+                }
+            }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                CookieManager.getInstance().flush()
+                val isTop = !isBottomAi
+                val savedZoom = if (isTop) topZoomPct else bottomZoomPct
+                if (savedZoom != 100) {
+                    applyReflowZoom(isTop, savedZoom, persist = false, notifyResize = true)
+                    mainHandler.postDelayed({
+                        applyReflowZoom(isTop, savedZoom, persist = false, notifyResize = true)
+                    }, 700L)
+                }
+
+                if (isTop) {
+                    if (!topHadError) {
+                        showTopStatus("LIVE \u00B7 ${shortHost(url)}", isError = false, autoHideMs = 1400L)
+                    }
+                } else if (!url.isNullOrBlank() && !urlInput.hasFocus()) {
+                    urlInput.setText(url)
+                }
+            }
+
+            override fun onReceivedError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                error: WebResourceError?
+            ) {
+                super.onReceivedError(view, request, error)
+                if (!isBottomAi && request?.isForMainFrame == true) {
+                    topHadError = true
+                    val desc = error?.description?.toString() ?: "Load failed"
+                    showTopStatus("ERR: $desc \u00B7 TAP TO EDIT URL", isError = true, autoHideMs = 0L)
+                }
+            }
+
+            override fun onReceivedHttpError(
+                view: WebView?,
+                request: WebResourceRequest?,
+                errorResponse: WebResourceResponse?
+            ) {
+                super.onReceivedHttpError(view, request, errorResponse)
+                if (!isBottomAi && request?.isForMainFrame == true) {
+                    topHadError = true
+                    val code = errorResponse?.statusCode ?: 0
+                    showTopStatus("HTTP $code (${shortHost(request.url?.toString())}) \u00B7 TAP URL", isError = true, autoHideMs = 0L)
+                }
+            }
+
+            override fun onReceivedSslError(
+                view: WebView?,
+                handler: SslErrorHandler?,
+                error: SslError?
+            ) {
+                handler?.cancel()
+                if (!isBottomAi) {
+                    topHadError = true
+                    showTopStatus("SSL ERR \u00B7 TAP TO EDIT URL", isError = true, autoHideMs = 0L)
                 }
             }
         }
     }
 
-    override fun onResume() {
-    super.onResume()
-    if (PermGateActivity.gate(this)) return
-    qDock?.onResume()
-    // Redraw if a hot push changed colours while Q was in the background.
-    if (pausedTheme != null && pausedTheme != themeSignature()) window.decorView.post { recreate() }
-    pausedTheme = null
-    askShizukuPermission()
-    QHotTheme.addListener(hotThemeListener)
-    QAutoUpdater.kickNow(applicationContext)
-    refreshSystemBadgesAsync()
-        
-        
-        refreshSavedMultiStepList()
-        TeachOverlayController.attach(this)
-        updateLiveStatus()
-        if (showingSettings) renderList()
+    private fun showTopStatus(msg: String, isError: Boolean, autoHideMs: Long) {
+        if (!::topStatusPill.isInitialized) return
+        topStatusHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        val accent = if (isError) "#FF2E5B" else "#00F5D4"
+        topStatusPill.text = msg
+        topStatusPill.setTextColor(Color.parseColor(accent))
+        topStatusPill.background = roundedBg("#E6050814", accent, 99f)
+        topStatusPill.visibility = View.VISIBLE
+        if (autoHideMs > 0L) {
+            val hide = Runnable { topStatusPill.visibility = View.GONE }
+            topStatusHideRunnable = hide
+            mainHandler.postDelayed(hide, autoHideMs)
+        }
     }
 
-    override fun onPause() {
-        super.onPause()
-        pausedTheme = themeSignature()
-        QHotTheme.removeListener(hotThemeListener)
-        mainHandler.removeCallbacks(clockTicker)
+    private fun shortHost(url: String?): String {
+        if (url.isNullOrBlank()) return "render"
+        return runCatching { Uri.parse(url).host.orEmpty().ifBlank { url } }.getOrDefault(url)
     }
+
+    private fun cleanChromeUserAgent(): String {
+        val def = WebSettings.getDefaultUserAgent(this)
+        return def
+            .replace("; wv", "")
+            .replace(Regex("Version/\\d+\\.\\d+\\s*"), "")
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun wireSplitterTouch(splitterBar: FrameLayout) {
+        var lastTapMs = 0L
+        var downRawY = 0f
+        var moved = false
+        var longPressed = false
+        val longPressRunnable = Runnable {
+            longPressed = true
+            showTopUrlDialog()
+        }
+
+        splitterBar.setOnTouchListener { _, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    val now = System.currentTimeMillis()
+                    if (now - lastTapMs < 280L) {
+                        lastTapMs = 0L
+                        mainHandler.removeCallbacks(longPressRunnable)
+                        applySplitRatio(50f, persist = true)
+                        flash("SPLIT RESET", "50% / 50%", "cyan")
+                        return@setOnTouchListener true
+                    }
+                    lastTapMs = now
+                    downRawY = event.rawY
+                    moved = false
+                    longPressed = false
+                    splitterHandle.setBackgroundColor(Color.parseColor("#00F5D4"))
+                    mainHandler.postDelayed(longPressRunnable, 550L)
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    if (longPressed) return@setOnTouchListener true
+                    if (!moved && abs(event.rawY - downRawY) > px(6)) {
+                        moved = true
+                        mainHandler.removeCallbacks(longPressRunnable)
+                    }
+                    if (moved) {
+                        val loc = IntArray(2)
+                        workspace.getLocationOnScreen(loc)
+                        val h = workspace.height.toFloat().coerceAtLeast(1f)
+                        val pct = (((event.rawY - loc[1]) / h) * 100f).coerceIn(12f, 88f)
+                        applySplitRatio(pct, persist = false)
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    splitterHandle.setBackgroundColor(Color.parseColor("#334155"))
+                    if (moved) {
+                        applySplitRatio(splitRatio, persist = true)
+                    }
+                    true
+                }
+
+                else -> false
+            }
+        }
+    }
+
+    private fun applySplitRatio(pct: Float, persist: Boolean) {
+        splitRatio = pct.coerceIn(12f, 88f)
+        (topPane.layoutParams as LinearLayout.LayoutParams).weight = splitRatio
+        (bottomPane.layoutParams as LinearLayout.LayoutParams).weight = 100f - splitRatio
+        topPane.requestLayout()
+        bottomPane.requestLayout()
+        if (persist) {
+            getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putFloat(KEY_SPLIT_RATIO, splitRatio)
+                .apply()
+        }
+    }
+
+    private fun normalizeUrl(raw: String): String? {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return null
+        return if (trimmed.startsWith("http://", ignoreCase = true) ||
+            trimmed.startsWith("https://", ignoreCase = true)
+        ) trimmed else "https://$trimmed"
+    }
+
+    private fun loadBottomUrl(raw: String) {
+        val target = normalizeUrl(raw) ?: return
+        urlInput.setText(target)
+        urlInput.clearFocus()
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_BOTTOM_URL, target)
+            .apply()
+        sessionReady = false
+        syncPayloadBtn()
+        bottomWebView.loadUrl(target)
+        flash("AI PANE LOADING", target, "purple")
+    }
+
+    private fun loadTopUrl(raw: String) {
+        val target = normalizeUrl(raw) ?: return
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putString(KEY_TOP_URL, target)
+            .apply()
+        topHadError = false
+        showTopStatus("LOADING ${shortHost(target)}...", isError = false, autoHideMs = 0L)
+        topWebView.clearCache(true)
+        topWebView.loadUrl(target)
+        flash("TOP PANE LOADING", target, "cyan")
+    }
+
+    private fun showAiPresetDialog() {
+        val labels = arrayOf(
+            "Gemini (Default)",
+            "ChatGPT",
+            "Claude",
+            "Reload Current AI Page"
+        )
+        val urls = arrayOf(
+            "https://gemini.google.com",
+            "https://chatgpt.com",
+            "https://claude.ai"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Bottom AI Pane")
+            .setItems(labels) { _, which ->
+                if (which < urls.size) {
+                    loadBottomUrl(urls[which])
+                } else {
+                    bottomWebView.reload()
+                    flash("AI PANE RELOADED", bottomWebView.url ?: "", "purple")
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showTopUrlDialog() {
+        val cur = topWebView.url ?: getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getString(KEY_TOP_URL, DEFAULT_TOP_URL) ?: DEFAULT_TOP_URL
+        val input = EditText(this).apply {
+            setText(cur)
+            hint = "https://your-render-app.onrender.com/"
+            isSingleLine = true
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Top Pane Render URL")
+            .setMessage("Presets:\n1) $DEFAULT_TOP_URL\n2) $ALT_TOP_URL")
+            .setView(input)
+            .setPositiveButton("Load") { _, _ -> loadTopUrl(input.text.toString()) }
+            .setNeutralButton("Hard Reload") { _, _ ->
+                topHadError = false
+                showTopStatus("RELOADING ${shortHost(cur)}...", isError = false, autoHideMs = 0L)
+                topWebView.clearCache(true)
+                topWebView.reload()
+            }
+            .setNegativeButton("Switch DRV/FFT") { _, _ ->
+                val next = if (cur.contains("fftbot", ignoreCase = true)) ALT_TOP_URL else DEFAULT_TOP_URL
+                loadTopUrl(next)
+            }
+            .show()
+    }
+
+    private fun logoutCurrentAi(wipeAllCookies: Boolean) {
+        val current = normalizeUrl(urlInput.text.toString()) ?: bottomWebView.url ?: DEFAULT_BOTTOM_URL
+        if (wipeAllCookies) {
+            CookieManager.getInstance().removeAllCookies {
+                CookieManager.getInstance().flush()
+            }
+            WebStorage.getInstance().deleteAllData()
+            sessionReady = false
+            syncPayloadBtn()
+            bottomWebView.loadUrl(current)
+            flash("COOKIES WIPED", "Cleared all WebView sessions", "amber")
+            return
+        }
+
+        val host = runCatching { Uri.parse(current).host.orEmpty().lowercase() }.getOrDefault("")
+        val logoutUrl = when {
+            host == "google.com" || host.endsWith(".google.com") -> "https://accounts.google.com/Logout"
+            host == "chatgpt.com" || host.endsWith(".chatgpt.com") -> "https://chatgpt.com/auth/logout"
+            host == "claude.ai" || host.endsWith(".claude.ai") -> "https://claude.ai/logout"
+            else -> null
+        }
+
+        if (logoutUrl != null) {
+            sessionReady = false
+            syncPayloadBtn()
+            bottomWebView.loadUrl(logoutUrl)
+            flash("LOGGING OUT", host, "amber")
+        } else {
+            flash("LONG-PRESS LOGOUT", "No preset logout for $host; hold button to wipe cookies", "amber")
+        }
+    }
+
+    private fun toggleGeminiVoice() {
+        val existing = liveVoice
+        if (existing != null && existing.isActive()) {
+            existing.stop()
+            return
+        }
+        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
+            return
+        }
+        startGeminiVoice()
+    }
+
+    private fun startGeminiVoice() {
+        val voice = liveVoice ?: GeminiLiveVoice(
+            apiKey = GEMINI_API_KEY,
+                context = this@MainActivity,
+            getCurrentPrompt = { barPrompt.text.toString() },
+            onSetPrompt = { txt ->
+                barPrompt.setText(txt)
+                barPrompt.setSelection(txt.length)
+            },
+            onClickPayload = { PatchOrchestrator.triggerPayload() },
+            onStatus = { title, sub, tone ->
+                flash(title, sub, tone)
+            },
+            onStateChanged = { active ->
+                micMode = active
+                syncMicBtn()
+            }
+        ).also { liveVoice = it }
+        voice.start()
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_RECORD_AUDIO) {
+            if (grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+                startGeminiVoice()
+            } else {
+                flash("MIC DENIED", "Allow microphone permission to use Gemini Live", "red")
+            }
+        }
+    }
+    private fun syncMicBtn() {
+        btnMic.text = if (micMode) "\uD83C\uDF99" else "\u270E"
+        btnMic.background = if (micMode) {
+            roundedBg("#3B174E", "#C084FC", 10f)
+        } else {
+            roundedBg("#111827", "#334155", 10f)
+        }
+        barPrompt.hint = if (micMode) "Mic Mode \u00B7 speak to write..." else "Write prompt..."
+    }
+
+    private fun syncPayloadBtn() {
+        btnPayload.background = if (sessionReady) {
+            roundedBg("#00F5D4", "#00F5D4", 10f)
+        } else {
+            roundedBg("#FF2E5B", "#FF2E5B", 10f)
+        }
+        btnPayload.setTextColor(Color.parseColor(if (sessionReady) "#020617" else "#FFFFFF"))
+    }
+
+    private fun flash(title: String, sub: String, tone: String = "cyan", durationMs: Long = 1500L) {
+        val hex = when (tone) {
+            "green" -> "#10B981"
+            "purple" -> "#A855F7"
+            "amber" -> "#F59E0B"
+            "red" -> "#FF2E5B"
+            else -> "#00F5D4"
+        }
+        flashBox.background = roundedBg("#EA050814", hex, 99f)
+        flashTitle.setTextColor(Color.parseColor(hex))
+        flashTitle.text = title
+        flashSub.text = sub
+        flashSub.visibility = if (sub.isBlank()) View.GONE else View.VISIBLE
+        flashLayer.visibility = View.VISIBLE
+        flashHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        val hide = Runnable { flashLayer.visibility = View.GONE }
+        flashHideRunnable = hide
+        mainHandler.postDelayed(hide, durationMs)
+    }
+
+    private fun makeBarActionBtn(
+        label: String,
+        fgHex: String,
+        bgHex: String,
+        strokeHex: String,
+        padHDp: Int,
+        onClick: () -> Unit
+    ): Button = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(Color.parseColor(fgHex))
+        textSize = 11f
+        typeface = Typeface.DEFAULT_BOLD
+        background = roundedBg(bgHex, strokeHex, 8f)
+        minWidth = 0
+        minimumWidth = 0
+        minHeight = 0
+        minimumHeight = 0
+        setPadding(px(padHDp), 0, px(padHDp), 0)
+        setOnClickListener { onClick() }
+    }
+
+    private fun makeEqualControlBtn(
+        label: String,
+        fgHex: String,
+        bgHex: String,
+        strokeHex: String,
+        onClick: () -> Unit
+    ): Button = Button(this).apply {
+        text = label
+        isAllCaps = false
+        setTextColor(Color.parseColor(fgHex))
+        textSize = 14f
+        typeface = Typeface.DEFAULT_BOLD
+        background = roundedBg(bgHex, strokeHex, 10f)
+        minWidth = 0
+        minimumWidth = 0
+        minHeight = 0
+        minimumHeight = 0
+        setPadding(0, 0, 0, 0)
+        layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f).apply {
+            marginEnd = px(5)
+        }
+        setOnClickListener { onClick() }
+    }
+
+    private fun roundedBg(fillHex: String, strokeHex: String? = null, radiusDp: Float = 10f): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(Color.parseColor(fillHex))
+            cornerRadius = radiusDp * dp
+            if (strokeHex != null) setStroke(px(1), Color.parseColor(strokeHex))
+        }
+
+    private fun px(v: Int): Int = (v * dp).toInt().coerceAtLeast(1)
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (showingSettings) {
-            setSettingsVisible(false)
+        if (::bottomWebView.isInitialized && bottomWebView.canGoBack()) {
+            bottomWebView.goBack()
+            return
+        }
+        if (::topWebView.isInitialized && topWebView.canGoBack()) {
+            topWebView.goBack()
             return
         }
         @Suppress("DEPRECATION")
@@ -289,1291 +1076,10 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        QHotTheme.removeListener(hotThemeListener)
-        mainHandler.removeCallbacks(clockTicker)
-        CommandRegistry.removeListener(registryListener)
-        GeminiLearnerService.onSessionUpdated = null
-        FastVoiceService.onUiUpdate = null
-        GeminiMultiTaskBench.onReportReady = null
-        qDock?.shutdown()
+        flashHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        topStatusHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        if (::topWebView.isInitialized) topWebView.destroy()
+        if (::bottomWebView.isInitialized) bottomWebView.destroy()
         super.onDestroy()
-    }
-
-    private fun px(v: Int): Int = (v * dp).toInt().coerceAtLeast(1)
-
-    private fun refreshSavedMultiStepList() {
-        multiStepTasks = CommandRegistry.snapshot().commands.filter {
-            it.preWarmedAction is ActionSpec.RecordedMacroAction
-        }
-    }
-
-    private fun setSettingsVisible(show: Boolean) {
-        showingSettings = show
-        homeView.visibility = if (show) View.GONE else View.VISIBLE
-        settingsView.visibility = if (show) View.VISIBLE else View.GONE
-        if (show) {
-            refreshSavedMultiStepList()
-            renderList()
-        }
-        updateSummary()
-    }
-
-    private fun toggleVoiceEngine() {
-        if (FastVoiceService.isRunning) {
-            FastVoiceService.stop(this)
-        } else {
-            ensureMicAndStartVoice()
-        QAutoUpdater.start(applicationContext)
-        if (intent?.getBooleanExtra("ota_reopened", false) == true) {
-            QAutoUpdater.notifyReopened(this)
-        }
-        }
-        window.decorView.postDelayed({ updateSummary() }, 250L)
-    }
-
-    private fun cardBackground(fill: Int = SURFACE, stroke: Int = QHotTheme.cardStroke): GradientDrawable =
-        GradientDrawable().apply {
-            setColor(fill)
-            setStroke(px(1).coerceAtLeast(2), stroke)
-            cornerRadius = 4f * dp
-        }
-
-    private fun buildLayout() {
-        val gap = px(2).coerceAtLeast(2)
-        val root = FrameLayout(this).apply {
-            setBackgroundColor(BG)
-        }
-
-        // ---- 1. Home Screen: Zero-Animation Glanceable Information Dashboard ----
-        homeView = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(BG)
-            setPadding(gap * 2, px(34), gap * 2, gap * 3)
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-
-        // Top thin utility header
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(px(4), px(2), px(4), px(4))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = gap }
-        }
-        dashEngineBadge = TextView(this).apply {
-            text = "AUTO · FASTEST O(1)"
-            setTextColor(GREEN)
-            textSize = 11f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            letterSpacing = 0.08f
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        lateinit var btnBench: Button
-        btnBench = makeBtn("COMPLEX", BG, ACCENT) {
-            if (GeminiMultiTaskBench.isRunning()) {
-                GeminiMultiTaskBench.stop()
-                btnBench.text = "COMPLEX"
-            } else if (!MyAccessibilityService.isRunning) {
-                resultLine.text = "A11Y OFF: click 1-Click Sync & Ready in Vani Studio first"
-            } else {
-                btnBench.text = "STOP"
-                resultLine.text = "Complex bench running: do not touch the phone..."
-                GeminiMultiTaskBench.runReasonSuite(this)
-            }
-        }.apply {
-            setOnLongClickListener {
-                val items = arrayOf(
-                    "R01 tip split (reasoning)",
-                    "R02 battery if/else (reasoning)",
-                    "R03 mega chain (reasoning)",
-                    "All 3 reasoning tasks",
-                    "All 8 long chains",
-                    "Old 20 short tasks",
-                    "Show last report"
-                )
-                AlertDialog.Builder(this@MainActivity)
-                    .setTitle("Complex Bench")
-                    .setItems(items) { _, which ->
-                        val ctx = this@MainActivity
-                        if (which == 6) {
-                            showBenchReport(GeminiMultiTaskBench.lastReport)
-                        } else if (!MyAccessibilityService.isRunning) {
-                            resultLine.text = "A11Y OFF: click 1-Click Sync & Ready in Vani Studio first"
-                        } else if (!GeminiMultiTaskBench.isRunning()) {
-                            btnBench.text = "STOP"
-                            when (which) {
-                                0, 1, 2 -> GeminiMultiTaskBench.REASON_SUITE.getOrNull(which)
-                                    ?.let { GeminiMultiTaskBench.runCases(ctx, listOf(it)) }
-                                3 -> GeminiMultiTaskBench.runReasonSuite(ctx)
-                                4 -> GeminiMultiTaskBench.runLongSuite(ctx)
-                                else -> GeminiMultiTaskBench.runFullSuite(ctx)
-                            }
-                        }
-                    }
-                    .setNegativeButton("Close", null)
-                    .show()
-                true
-            }
-        }
-        GeminiMultiTaskBench.onReportReady = { rep ->
-            runOnUiThread {
-                btnBench.text = "COMPLEX"
-                showBenchReport(rep)
-            }
-        }
-        val btnAllTasks = makeBtn("ALL TASKS", TEXT_PRI, SURFACE) { setSettingsVisible(true) }
-        topBar.addView(dashEngineBadge)
-        topBar.addView(btnBench)
-        topBar.addView(btnAllTasks)
-
-        val dashCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        val dashScroll = ScrollView(this).apply {
-            isVerticalScrollBarEnabled = false
-            addView(dashCol)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            )
-        }
-        // Home screen = armed orb only (tap: fire animation, no settings entry)
-        homeView.addView(buildOrb())
-        qDock = QDock(this, onOpenAllTasks = { setSettingsVisible(true) })
-        homeView.addView(qDock!!.buildView())
-
-        // 1) Hero Clock & Date Card (HHMMSS + Full Day + DD - Month - YYYY)
-        val heroCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            background = cardBackground(SURFACE, ACCENT)
-            setPadding(px(10), px(16), px(10), px(16))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = gap }
-        }
-        dashTimeView = TextView(this).apply {
-            text = "000000"
-            setTextColor(TEXT_PRI)
-            textSize = 54f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            letterSpacing = 0.12f
-            gravity = Gravity.CENTER
-        }
-        dashDayView = TextView(this).apply {
-            text = "Saturday"
-            setTextColor(GREEN)
-            textSize = 21f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            letterSpacing = 0.06f
-            gravity = Gravity.CENTER
-            setPadding(0, px(6), 0, px(3))
-        }
-        dashDateView = TextView(this).apply {
-            text = "12 - December - 2026"
-            setTextColor(ACCENT)
-            textSize = 17f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            gravity = Gravity.CENTER
-        }
-        heroCard.addView(dashTimeView)
-        heroCard.addView(dashDayView)
-        heroCard.addView(dashDateView)
-        dashCol.addView(heroCard)
-
-        // 2) Telemetry Row 1: Battery + Network & Core
-        val teleRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = gap }
-        }
-
-        val batCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = cardBackground()
-            setPadding(px(9), px(8), px(9), px(7))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = gap
-            }
-        }
-        batCard.addView(TextView(this).apply {
-            text = "BATTERY"
-            setTextColor(TEXT_SEC)
-            textSize = 9f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-        })
-        dashBatValue = TextView(this).apply {
-            text = "--%"
-            setTextColor(GREEN)
-            textSize = 19f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            setPadding(0, px(1), 0, px(1))
-        }
-        dashBatSub = TextView(this).apply {
-            text = "READING..."
-            setTextColor(TEXT_SEC)
-            textSize = 9f
-            typeface = Typeface.MONOSPACE
-            setPadding(0, 0, 0, px(5))
-        }
-        val batBarRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(5))
-        }
-        dashBatFillGreen = View(this).apply {
-            setBackgroundColor(GREEN)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 50f)
-        }
-        dashBatFillRed = View(this).apply {
-            setBackgroundColor(DANGER)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 50f)
-        }
-        batBarRow.addView(dashBatFillGreen)
-        batBarRow.addView(dashBatFillRed)
-        batCard.addView(dashBatValue)
-        batCard.addView(dashBatSub)
-        batCard.addView(batBarRow)
-
-        val netCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = cardBackground()
-            setPadding(px(9), px(8), px(9), px(7))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-        }
-        netCard.addView(TextView(this).apply {
-            text = "SYSTEM & NET"
-            setTextColor(TEXT_SEC)
-            textSize = 9f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-        })
-        dashNetValue = TextView(this).apply {
-            text = "ONLINE"
-            setTextColor(GREEN)
-            textSize = 18f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            setPadding(0, px(1), 0, px(1))
-        }
-        dashNetSub = TextView(this).apply {
-            text = "A11Y:-- SHIZ:--"
-            setTextColor(TEXT_SEC)
-            textSize = 9f
-            typeface = Typeface.MONOSPACE
-        }
-        dashTasksCount = TextView(this).apply {
-            text = "TASKS: --"
-            setTextColor(ACCENT)
-            textSize = 9f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            setPadding(0, px(3), 0, 0)
-        }
-        netCard.addView(dashNetValue)
-        netCard.addView(dashNetSub)
-        netCard.addView(dashTasksCount)
-
-        teleRow.addView(batCard)
-        teleRow.addView(netCard)
-        dashCol.addView(teleRow)
-
-        // 3) Telemetry Row 2: Live RAM + CPU / Storage
-        val hwRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = gap }
-        }
-
-        val ramCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = cardBackground()
-            setPadding(px(9), px(8), px(9), px(7))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
-                marginEnd = gap
-            }
-        }
-        ramCard.addView(TextView(this).apply {
-            text = "RAM"
-            setTextColor(TEXT_SEC)
-            textSize = 9f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-        })
-        dashRamValue = TextView(this).apply {
-            text = "--%"
-            setTextColor(GREEN)
-            textSize = 19f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            setPadding(0, px(1), 0, px(1))
-        }
-        dashRamSub = TextView(this).apply {
-            text = "-- / -- GB"
-            setTextColor(TEXT_SEC)
-            textSize = 9f
-            typeface = Typeface.MONOSPACE
-            setPadding(0, 0, 0, px(5))
-        }
-        val ramBarRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(5))
-        }
-        dashRamFillGreen = View(this).apply {
-            setBackgroundColor(GREEN)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 50f)
-        }
-        dashRamFillRed = View(this).apply {
-            setBackgroundColor(DANGER)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 50f)
-        }
-        ramBarRow.addView(dashRamFillGreen)
-        ramBarRow.addView(dashRamFillRed)
-        ramCard.addView(dashRamValue)
-        ramCard.addView(dashRamSub)
-        ramCard.addView(ramBarRow)
-
-        val cpuCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = cardBackground()
-            setPadding(px(9), px(8), px(9), px(7))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        cpuCard.addView(TextView(this).apply {
-            text = "CPU & DISK"
-            setTextColor(TEXT_SEC)
-            textSize = 9f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-        })
-        dashCpuValue = TextView(this).apply {
-            text = "--%"
-            setTextColor(ACCENT)
-            textSize = 19f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            setPadding(0, px(1), 0, px(1))
-        }
-        dashCpuSub = TextView(this).apply {
-            text = "DISK -- GB FREE"
-            setTextColor(TEXT_SEC)
-            textSize = 9f
-            typeface = Typeface.MONOSPACE
-            setPadding(0, 0, 0, px(5))
-        }
-        val cpuBarRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(5))
-        }
-        dashCpuFillGreen = View(this).apply {
-            setBackgroundColor(GREEN)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 50f)
-        }
-        dashCpuFillRed = View(this).apply {
-            setBackgroundColor(DANGER)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 50f)
-        }
-        cpuBarRow.addView(dashCpuFillGreen)
-        cpuBarRow.addView(dashCpuFillRed)
-        cpuCard.addView(dashCpuValue)
-        cpuCard.addView(dashCpuSub)
-        cpuCard.addView(cpuBarRow)
-
-        hwRow.addView(ramCard)
-        hwRow.addView(cpuCard)
-        dashCol.addView(hwRow)
-
-        // 4) Trading Session Timer Card (Mon 05:30 IST -> Sat 05:30 IST active; Sat/Sun OFF)
-        val tradeCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = cardBackground()
-            setPadding(px(9), px(8), px(9), px(7))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = gap }
-        }
-        val tradeHead = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        dashTradeState = TextView(this).apply {
-            text = "TRADING · READING"
-            setTextColor(GREEN)
-            textSize = 10.5f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        dashTradeCountdown = TextView(this).apply {
-            text = "00:00:00"
-            setTextColor(TEXT_PRI)
-            textSize = 14f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-        }
-        tradeHead.addView(dashTradeState)
-        tradeHead.addView(dashTradeCountdown)
-
-        dashTradeSub = TextView(this).apply {
-            text = "MON 05:30 → SAT 05:30 IST"
-            setTextColor(TEXT_SEC)
-            textSize = 9f
-            typeface = Typeface.MONOSPACE
-            setPadding(0, px(2), 0, px(5))
-        }
-        val tradeBarRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(5))
-        }
-        dashTradeFillGreen = View(this).apply {
-            setBackgroundColor(GREEN)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 50f)
-        }
-        dashTradeFillRed = View(this).apply {
-            setBackgroundColor(DANGER)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 50f)
-        }
-        tradeBarRow.addView(dashTradeFillGreen)
-        tradeBarRow.addView(dashTradeFillRed)
-        tradeCard.addView(tradeHead)
-        tradeCard.addView(dashTradeSub)
-        tradeCard.addView(tradeBarRow)
-        dashCol.addView(tradeCard)
-
-        // 5) Lockable Daily Routine Tracker Card (with joint green/red completion bar)
-        val routineCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = cardBackground()
-            setPadding(px(9), px(8), px(9), px(8))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = gap }
-        }
-        val routineHead = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = px(4) }
-        }
-        dashRoutineCount = TextView(this).apply {
-            text = "DAILY ROUTINE · 0/${routineItems.size}"
-            setTextColor(ACCENT)
-            textSize = 10f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        dashRoutineLockBtn = makeBtn("UNLOCKED", BG, GREEN) {
-            routineLocked = !routineLocked
-            persistRoutineState()
-            renderRoutineGrid()
-        }
-        routineHead.addView(dashRoutineCount)
-        routineHead.addView(dashRoutineLockBtn)
-
-        val routineBarRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(5)).apply {
-                bottomMargin = px(6)
-            }
-        }
-        dashRoutineFillGreen = View(this).apply {
-            setBackgroundColor(GREEN)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-        }
-        dashRoutineFillRed = View(this).apply {
-            setBackgroundColor(DANGER)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 99f)
-        }
-        routineBarRow.addView(dashRoutineFillGreen)
-        routineBarRow.addView(dashRoutineFillRed)
-
-        dashRoutineGrid = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-        }
-        routineCard.addView(routineHead)
-        routineCard.addView(routineBarRow)
-        routineCard.addView(dashRoutineGrid)
-        dashCol.addView(routineCard)
-
-        loadRoutineState()
-        renderRoutineGrid()
-
-        // 6) Bottom Live Voice Telemetry Strip (glanceable last heard + last action)
-        val voiceCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = cardBackground()
-            setPadding(px(9), px(7), px(9), px(7))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        dashHeardLine = TextView(this).apply {
-            text = "HEARD: (listening)"
-            setTextColor(ACCENT)
-            textSize = 10f
-            typeface = Typeface.MONOSPACE
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-        }
-        dashResultLine = TextView(this).apply {
-            text = "AUTO · FASTEST O(1) READY"
-            setTextColor(TEXT_SEC)
-            textSize = 9.5f
-            typeface = Typeface.MONOSPACE
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-            setPadding(0, px(2), 0, 0)
-        }
-        voiceCard.addView(dashHeardLine)
-        voiceCard.addView(dashResultLine)
-        dashCol.addView(voiceCard)
-
-        // ---- 2. Unified All-in-One Tasks Screen (single flat list, zero category filters, zero mode toggles) ----
-        settingsView = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(BG)
-            setPadding(px(8), px(34), px(8), px(8))
-            visibility = View.GONE
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-
-        val head = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val btnBack = makeBtn("← DASH", TEXT_PRI, SURFACE) {
-            setSettingsVisible(false)
-        }.apply {
-            (layoutParams as LinearLayout.LayoutParams).apply {
-                marginStart = 0
-                marginEnd = px(4)
-            }
-        }
-        val title = TextView(this).apply {
-            text = "ALL TASKS"
-            setTextColor(ACCENT)
-            textSize = 13.5f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        btnVoiceToggle = makeBtn("MIC:ON", BG, ACCENT) { toggleVoiceEngine() }
-        val btnRefresh = makeBtn("SYNC", TEXT_PRI, SURFACE) {
-            CommandRegistry.refreshPreWarmedApps(this)
-            reloadCommands()
-            FastVoiceService.refreshCommands()
-            resultLine.text = "Synced all multi-step tasks, settings & apps"
-        }
-        head.addView(btnBack)
-        head.addView(title)
-        head.addView(btnVoiceToggle)
-        head.addView(btnRefresh)
-        settingsView.addView(head)
-
-        val statusBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                topMargin = px(4)
-                bottomMargin = px(3)
-            }
-        }
-        summaryLine = TextView(this).apply {
-            setTextColor(TEXT_SEC)
-            textSize = 9.5f
-            typeface = Typeface.MONOSPACE
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        statusBar.addView(summaryLine)
-
-        heardLine = TextView(this).apply {
-            setTextColor(ACCENT)
-            setBackgroundColor(ROW_ALT)
-            textSize = 10.5f
-            typeface = Typeface.MONOSPACE
-            setPadding(px(8), px(4), px(8), px(4))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = px(3) }
-        }
-        resultLine = TextView(this).apply {
-            text = "Say any command or new multi-step phrase to teach Gemini live"
-            setTextColor(TEXT_PRI)
-            setBackgroundColor(SURFACE)
-            textSize = 10f
-            typeface = Typeface.MONOSPACE
-            setPadding(px(8), px(4), px(8), px(4))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = px(5) }
-        }
-        settingsView.addView(statusBar)
-        settingsView.addView(heardLine)
-        settingsView.addView(resultLine)
-
-        val searchBox = EditText(this).apply {
-            hint = "Search all tasks, phrases, apps, toggles..."
-            setHintTextColor(TEXT_SEC)
-            setTextColor(TEXT_PRI)
-            setBackgroundColor(SURFACE)
-            textSize = 11.5f
-            typeface = Typeface.MONOSPACE
-            setSingleLine(true)
-            setPadding(px(9), px(7), px(9), px(7))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                px(36)
-            ).apply { bottomMargin = px(4) }
-            addTextChangedListener(object : TextWatcher {
-                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
-                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
-                    searchQuery = s?.toString()?.trim()?.lowercase(Locale.US).orEmpty()
-                    renderList()
-                }
-                override fun afterTextChanged(s: Editable?) {}
-            })
-        }
-        settingsView.addView(searchBox)
-
-        listContainer = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        val scroll = ScrollView(this).apply {
-            addView(listContainer)
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-        }
-        settingsView.addView(scroll)
-
-        root.addView(homeView)
-        root.addView(settingsView)
-        setContentView(root)
-    }
-
-    private fun buildOrb(): ArmedOrbView = ArmedOrbView(this).apply {
-        layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f)
-        setOnClickListener {
-            if (!FastVoiceService.isRunning) ensureMicAndStartVoice()
-        }
-        orb = this
-    }
-
-    private fun ensureMicAndStartVoice() {
-        val missing = mutableListOf<String>()
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            missing.add(Manifest.permission.RECORD_AUDIO)
-        }
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            missing.add(Manifest.permission.POST_NOTIFICATIONS)
-        }
-        if (missing.isNotEmpty()) {
-            requestPermissions(missing.toTypedArray(), 301)
-            return
-        }
-        FastVoiceService.startSafely(this)
-        window.decorView.postDelayed({ updateSummary() }, 250L)
-    }
-
-    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
-        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 301) {
-            FastVoiceService.startSafely(this)
-            updateSummary()
-        }
-    }
-
-    private fun refreshSystemBadgesAsync() {
-        execPool.execute {
-            cachedShizukuReady = TwoStepCommands.isShizukuReady()
-            runOnUiThread { updateSummary() }
-        }
-    }
-
-    private fun reloadCommands() {
-        execPool.execute {
-            val loaded = TwoStepCommands.fetchAll(this)
-            cachedShizukuReady = TwoStepCommands.isShizukuReady()
-            runOnUiThread {
-                twoStepItems = loaded
-                refreshSavedMultiStepList()
-                updateSummary()
-                if (showingSettings) renderList()
-            }
-        }
-    }
-
-    private fun updateClockAndTelemetry() {
-        val now = Date()
-        val hhmmss = timeFmt.format(now)
-        val dayStr = dayFmt.format(now)
-        val dateStr = dateFmt.format(now)
-        if (dashTimeView.text != hhmmss) dashTimeView.text = hhmmss
-        if (dashDayView.text != dayStr) dashDayView.text = dayStr
-        if (dashDateView.text != dateStr) dashDateView.text = dateStr
-
-        val batIntent = runCatching { registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) }.getOrNull()
-        if (batIntent != null) {
-            val lvl = batIntent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
-            val scale = batIntent.getIntExtra(BatteryManager.EXTRA_SCALE, 100).coerceAtLeast(1)
-            val pct = if (lvl >= 0) (lvl * 100 / scale).coerceIn(0, 100) else 0
-            val status = batIntent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
-            val charging = status == BatteryManager.BATTERY_STATUS_CHARGING || status == BatteryManager.BATTERY_STATUS_FULL
-            val tempC = batIntent.getIntExtra(BatteryManager.EXTRA_TEMPERATURE, 0) / 10f
-            dashBatValue.text = "$pct%"
-            dashBatValue.setTextColor(if (pct >= 25 || charging) GREEN else DANGER)
-            val chgTag = if (charging) "CHARGING" else "BATTERY"
-            dashBatSub.text = "$chgTag · ${"%.1f".format(Locale.US, tempC)}°C"
-            (dashBatFillGreen.layoutParams as LinearLayout.LayoutParams).weight = pct.toFloat().coerceAtLeast(0.5f)
-            (dashBatFillRed.layoutParams as LinearLayout.LayoutParams).weight = (100 - pct).toFloat().coerceAtLeast(0.5f)
-            dashBatFillGreen.requestLayout()
-        }
-
-        val netLabel = readNetworkLabel()
-        dashNetValue.text = netLabel
-        dashNetValue.setTextColor(if (netLabel == "OFFLINE") DANGER else GREEN)
-
-        updateHardwareCards()
-        updateTradingTimerCard()
-    }
-
-    private fun updateHardwareCards() {
-        // RAM telemetry
-        runCatching {
-            val am = getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager ?: return@runCatching
-            val mi = ActivityManager.MemoryInfo()
-            am.getMemoryInfo(mi)
-            val totalGb = mi.totalMem / 1_073_741_824.0
-            val availGb = mi.availMem / 1_073_741_824.0
-            val usedGb = (totalGb - availGb).coerceAtLeast(0.0)
-            val freePct = ((availGb / totalGb.coerceAtLeast(0.1)) * 100.0).toInt().coerceIn(0, 100)
-            val usedPct = (100 - freePct).coerceIn(0, 100)
-            dashRamValue.text = "$usedPct% USED"
-            dashRamValue.setTextColor(if (usedPct <= 80) GREEN else DANGER)
-            dashRamSub.text = "${"%.1f".format(Locale.US, usedGb)} / ${"%.1f".format(Locale.US, totalGb)} GB"
-            (dashRamFillGreen.layoutParams as LinearLayout.LayoutParams).weight = freePct.toFloat().coerceAtLeast(0.5f)
-            (dashRamFillRed.layoutParams as LinearLayout.LayoutParams).weight = usedPct.toFloat().coerceAtLeast(0.5f)
-            dashRamFillGreen.requestLayout()
-        }
-
-        // CPU frequency scale + Storage free
-        val cpuPct = readCpuFreqLoadPct()
-        val freeDiskGb = runCatching {
-            val st = StatFs(Environment.getDataDirectory().path)
-            st.availableBytes / 1_073_741_824.0
-        }.getOrDefault(0.0)
-        val idlePct = (100 - cpuPct).coerceIn(0, 100)
-        dashCpuValue.text = "$cpuPct% CPU"
-        dashCpuValue.setTextColor(if (cpuPct <= 75) ACCENT else DANGER)
-        dashCpuSub.text = "DISK ${"%.1f".format(Locale.US, freeDiskGb)} GB FREE"
-        (dashCpuFillGreen.layoutParams as LinearLayout.LayoutParams).weight = idlePct.toFloat().coerceAtLeast(0.5f)
-        (dashCpuFillRed.layoutParams as LinearLayout.LayoutParams).weight = cpuPct.toFloat().coerceAtLeast(0.5f)
-        dashCpuFillGreen.requestLayout()
-    }
-
-    private fun readCpuFreqLoadPct(): Int {
-        return runCatching {
-            val cores = Runtime.getRuntime().availableProcessors().coerceIn(1, 16)
-            var sumRatio = 0.0
-            var counted = 0
-            for (i in 0 until cores) {
-                val curFile = File("/sys/devices/system/cpu/cpu$i/cpufreq/scaling_cur_freq")
-                val maxFile = File("/sys/devices/system/cpu/cpu$i/cpufreq/cpuinfo_max_freq")
-                if (!curFile.canRead() || !maxFile.canRead()) continue
-                val cur = curFile.readText().trim().toLongOrNull() ?: continue
-                val max = maxFile.readText().trim().toLongOrNull() ?: continue
-                if (max > 0L) {
-                    sumRatio += (cur.toDouble() / max.toDouble()).coerceIn(0.0, 1.0)
-                    counted++
-                }
-            }
-            if (counted > 0) ((sumRatio / counted) * 100.0).toInt().coerceIn(1, 100) else 25
-        }.getOrDefault(25)
-    }
-
-    private fun updateTradingTimerCard() {
-        val cal = Calendar.getInstance(istZone)
-        val dow = cal.get(Calendar.DAY_OF_WEEK) // Sun=1, Mon=2 .. Sat=7
-        val dayFromMon = (dow - Calendar.MONDAY + 7) % 7 // Mon=0 .. Fri=4, Sat=5, Sun=6
-        val secInDay = cal.get(Calendar.HOUR_OF_DAY) * 3600L + cal.get(Calendar.MINUTE) * 60L + cal.get(Calendar.SECOND)
-        val weekSec = dayFromMon * 86400L + secInDay
-
-        val openSec = 5L * 3600L + 30L * 60L                // Mon 05:30 IST
-        val closeSec = 5L * 86400L + 5L * 3600L + 30L * 60L // Sat 05:30 IST
-        val totalWeekSec = 7L * 86400L
-
-        val isActive = weekSec in openSec until closeSec
-        val remainingSec: Long
-        val progressPct: Int
-
-        if (isActive) {
-            remainingSec = closeSec - weekSec
-            val activeTotal = closeSec - openSec // 120h
-            progressPct = (((weekSec - openSec) * 100L) / activeTotal).toInt().coerceIn(1, 99)
-            val hrMin = cal.get(Calendar.HOUR_OF_DAY) * 60 + cal.get(Calendar.MINUTE)
-            val fxDesk = when {
-                hrMin in 330 until 750 -> "TOKYO / ASIA"
-                hrMin in 750 until 1050 -> "LONDON OPEN"
-                hrMin in 1050 until 1320 -> "LONDON + NY PEAK"
-                else -> "NEW YORK"
-            }
-            dashTradeState.text = "ACTIVE · $fxDesk"
-            dashTradeState.setTextColor(GREEN)
-            dashTradeSub.text = "ENDS SAT 05:30 IST · $progressPct% WEEK DONE"
-        } else {
-            remainingSec = if (weekSec >= closeSec) (totalWeekSec - weekSec) + openSec else (openSec - weekSec)
-            val offTotal = totalWeekSec - (closeSec - openSec) // 48h weekend
-            val offElapsed = (offTotal - remainingSec).coerceAtLeast(0L)
-            progressPct = ((offElapsed * 100L) / offTotal.coerceAtLeast(1L)).toInt().coerceIn(1, 99)
-            dashTradeState.text = "WEEKEND OFF · REST"
-            dashTradeState.setTextColor(DANGER)
-            dashTradeSub.text = "RESUMES MON 05:30 IST · NO TRADE/CODE"
-        }
-
-        val d = remainingSec / 86400L
-        val h = (remainingSec % 86400L) / 3600L
-        val m = (remainingSec % 3600L) / 60L
-        val s = remainingSec % 60L
-        dashTradeCountdown.text = if (d > 0L) {
-            "${d}d %02d:%02d:%02d".format(Locale.US, h, m, s)
-        } else {
-            "%02d:%02d:%02d".format(Locale.US, h, m, s)
-        }
-
-        val greenW = if (isActive) (100 - progressPct).toFloat() else progressPct.toFloat()
-        val redW = (100f - greenW)
-        (dashTradeFillGreen.layoutParams as LinearLayout.LayoutParams).weight = greenW.coerceAtLeast(0.5f)
-        (dashTradeFillRed.layoutParams as LinearLayout.LayoutParams).weight = redW.coerceAtLeast(0.5f)
-        dashTradeFillGreen.requestLayout()
-    }
-
-    private fun loadRoutineState() {
-        val prefs = getSharedPreferences("vani_routine_v1", Context.MODE_PRIVATE)
-        val todayKey = dayKeyFmt.format(Date())
-        val savedDay = prefs.getString("day_key", "")
-        routineDone.clear()
-        if (savedDay != todayKey) {
-            routineLocked = false
-            routineItems.forEach { routineDone[it.key] = false }
-            persistRoutineState()
-        } else {
-            routineLocked = prefs.getBoolean("locked", false)
-            routineItems.forEach { routineDone[it.key] = prefs.getBoolean("item_${it.key}", false) }
-        }
-    }
-
-    private fun persistRoutineState() {
-        val prefs = getSharedPreferences("vani_routine_v1", Context.MODE_PRIVATE)
-        prefs.edit().apply {
-            putString("day_key", dayKeyFmt.format(Date()))
-            putBoolean("locked", routineLocked)
-            routineItems.forEach { putBoolean("item_${it.key}", routineDone[it.key] == true) }
-        }.apply()
-    }
-
-    private fun renderRoutineGrid() {
-        dashRoutineGrid.removeAllViews()
-        val gap = px(2).coerceAtLeast(2)
-        val doneCount = routineItems.count { routineDone[it.key] == true }
-        val total = routineItems.size.coerceAtLeast(1)
-        val pct = (doneCount * 100) / total
-
-        dashRoutineCount.text = "DAILY ROUTINE · $doneCount/$total ($pct%)"
-        dashRoutineLockBtn.text = if (routineLocked) "LOCKED" else "UNLOCKED"
-        dashRoutineLockBtn.setBackgroundColor(if (routineLocked) DANGER else GREEN)
-        dashRoutineLockBtn.setTextColor(if (routineLocked) TEXT_PRI else BG)
-
-        (dashRoutineFillGreen.layoutParams as LinearLayout.LayoutParams).weight = pct.toFloat().coerceAtLeast(0.5f)
-        (dashRoutineFillRed.layoutParams as LinearLayout.LayoutParams).weight = (100 - pct).toFloat().coerceAtLeast(0.5f)
-        dashRoutineFillGreen.requestLayout()
-
-        // Render compact 3-column x 2-row grid with 2px uniform spacing
-        var idx = 0
-        while (idx < routineItems.size) {
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply { bottomMargin = gap }
-            }
-            for (c in 0 until 3) {
-                val entry = routineItems.getOrNull(idx + c) ?: continue
-                val isDone = routineDone[entry.key] == true
-                val chip = Button(this).apply {
-                    text = if (isDone) "✓ ${entry.label}" else entry.label
-                    setTextColor(if (isDone) BG else TEXT_PRI)
-                    setBackgroundColor(if (isDone) GREEN else ROW_ALT)
-                    textSize = 9.5f
-                    typeface = Typeface.MONOSPACE
-                    setTypeface(typeface, Typeface.BOLD)
-                    minHeight = 0
-                    minimumHeight = 0
-                    minWidth = 0
-                    minimumWidth = 0
-                    setPadding(px(4), px(6), px(4), px(6))
-                    layoutParams = LinearLayout.LayoutParams(0, px(30), 1f).apply {
-                        if (c < 2) marginEnd = gap
-                    }
-                    setOnClickListener {
-                        if (routineLocked) return@setOnClickListener
-                        routineDone[entry.key] = !isDone
-                        persistRoutineState()
-                        renderRoutineGrid()
-                    }
-                }
-                row.addView(chip)
-            }
-            dashRoutineGrid.addView(row)
-            idx += 3
-        }
-    }
-
-    private fun readNetworkLabel(): String {
-        return runCatching {
-            val cm = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return "OFFLINE"
-            val net = cm.activeNetwork ?: return "OFFLINE"
-            val caps = cm.getNetworkCapabilities(net) ?: return "OFFLINE"
-            when {
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WI-FI"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "MOBILE DATA"
-                caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) -> "ETHERNET"
-                caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) -> "ONLINE"
-                else -> "OFFLINE"
-            }
-        }.getOrDefault("OFFLINE")
-    }
-
-    private fun updateLiveStatus() {
-        val voiceOn = FastVoiceService.isRunning
-        val hasErr = FastVoiceService.lastError.isNotBlank()
-        val geminiOn = GeminiLearnerService.isSessionActive() || GeminiLiveVoiceSession.isActive
-        val activeTask = GeminiLearnerService.activeSession?.triggerName.orEmpty()
-        orb?.mode = when {
-            hasErr || !voiceOn -> ArmedOrbView.Mode.OFF
-            geminiOn -> ArmedOrbView.Mode.LIVE
-            else -> ArmedOrbView.Mode.ARMED
-        }
-
-        val badgeTxt = when {
-            hasErr -> "ERR · ${FastVoiceService.lastError}"
-            !voiceOn -> "VOICE OFF"
-            geminiOn -> if (activeTask.isNotEmpty()) "AUTO · GEMINI ($activeTask)" else "AUTO · GEMINI LIVE"
-            else -> "GEMINI READY"
-        }
-        if (dashEngineBadge.text != badgeTxt) {
-            dashEngineBadge.text = badgeTxt
-            dashEngineBadge.setTextColor(
-                when {
-                    hasErr || !voiceOn -> DANGER
-                    geminiOn -> ACCENT
-                    else -> GREEN
-                }
-            )
-        }
-
-        val hTxt = "HEARD: ${FastVoiceService.lastHeard}"
-        if (dashHeardLine.text != hTxt) dashHeardLine.text = hTxt
-        val execTxt = if (geminiOn) GeminiLearnerService.lastStatus else FastVoiceService.lastExecution
-        if (dashResultLine.text != execTxt) dashResultLine.text = execTxt
-
-        if (showingSettings) {
-            val errPart = if (hasErr) " [${FastVoiceService.lastError}]" else ""
-            val hLine = "HEARD (${FastVoiceService.engineLabel}): \"${FastVoiceService.lastHeard}\"$errPart"
-            if (heardLine.text != hLine) heardLine.text = hLine
-            if (resultLine.text != execTxt) resultLine.text = execTxt
-        }
-    }
-
-    private fun updateSummary() {
-        updateLiveStatus()
-        val voiceOn = FastVoiceService.isRunning
-        val a11y = if (MyAccessibilityService.isRunning) "OK" else "OFF"
-        val shizuku = if (cachedShizukuReady) "OK" else "OFF"
-        val total = multiStepTasks.size + twoStepItems.size
-
-        dashNetSub.text = "A11Y:$a11y · SHIZ:$shizuku"
-        dashTasksCount.text = "TASKS:$total (${multiStepTasks.size} MULTI · ${twoStepItems.size} FAST)"
-
-        btnVoiceToggle.text = if (voiceOn) "MIC:ON" else "MIC:OFF"
-        btnVoiceToggle.setBackgroundColor(if (voiceOn) GREEN else DANGER)
-        btnVoiceToggle.setTextColor(if (voiceOn) BG else TEXT_PRI)
-
-        summaryLine.text = "ALL:$total (${multiStepTasks.size} MULTI · ${twoStepItems.size} 2-STEP) | A11Y:$a11y SHIZ:$shizuku"
-    }
-
-    private fun renderList() {
-        listContainer.removeAllViews()
-        var rowIndex = 0
-
-        val filteredMulti = multiStepTasks.filter { rec ->
-            if (searchQuery.isEmpty()) true
-            else rec.allPhrases().any { it.contains(searchQuery) } ||
-                rec.preWarmedAction.compactLabel().lowercase(Locale.US).contains(searchQuery)
-        }
-        for (rec in filteredMulti) {
-            listContainer.addView(buildMultiStepRow(rec, rowIndex++))
-        }
-
-        val filteredTwoStep = twoStepItems.filter { item ->
-            searchQuery.isEmpty() ||
-                item.name.lowercase(Locale.US).contains(searchQuery) ||
-                item.subtitle.lowercase(Locale.US).contains(searchQuery) ||
-                item.aliases.any { it.lowercase(Locale.US).contains(searchQuery) }
-        }
-        for (item in filteredTwoStep) {
-            listContainer.addView(buildTwoStepRow(item, rowIndex++))
-        }
-
-        if (rowIndex == 0) {
-            listContainer.addView(TextView(this).apply {
-                text = "No matching tasks — speak any new command to teach Gemini"
-                setTextColor(TEXT_SEC)
-                typeface = Typeface.MONOSPACE
-                textSize = 11f
-                setPadding(px(8), px(16), px(8), px(16))
-            })
-        }
-    }
-
-    private fun buildMultiStepRow(rec: CommandRecord, idx: Int): View {
-        val steps = (rec.preWarmedAction as? ActionSpec.RecordedMacroAction)?.steps.orEmpty()
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(if (idx % 2 == 0) BG else ROW_ALT)
-            setPadding(px(8), px(7), px(4), px(7))
-        }
-
-        val infoCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        infoCol.addView(TextView(this).apply {
-            text = "⚡ ${rec.triggerName}  [${steps.size} steps]"
-            setTextColor(GREEN)
-            textSize = 11.5f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-        })
-        infoCol.addView(TextView(this).apply {
-            text = steps.joinToString(" → ") { it.summary() }.ifBlank { rec.preWarmedAction.compactLabel() }
-            setTextColor(TEXT_PRI)
-            textSize = 9.5f
-            typeface = Typeface.MONOSPACE
-        })
-        val phrases = rec.allPhrases()
-        infoCol.addView(TextView(this).apply {
-            text = "VOICES(${phrases.size}): ${phrases.joinToString(" · ")}"
-            setTextColor(TEXT_SEC)
-            textSize = 9f
-            typeface = Typeface.MONOSPACE
-        })
-        row.addView(infoCol)
-
-        row.addView(makeBtn("RUN", BG, GREEN) {
-            resultLine.text = "Running multi-step: ${rec.triggerName} ..."
-            CommandRouter.dispatchSavedCommandFast(this, rec, rec.triggerName) { ok, detail, ms ->
-                runOnUiThread {
-                    resultLine.text = "${if (ok) "OK" else "FAIL"} [MULTI ${ms}ms] ${rec.triggerName} -> $detail"
-                }
-            }
-        })
-        row.addView(makeBtn("+VOX", ACCENT, SURFACE) { showManageVoicesDialog(rec) })
-        row.addView(makeBtn("✕", DANGER, SURFACE) {
-            CommandRegistry.deleteCommand(rec.id)
-            FastVoiceService.refreshCommands()
-        })
-        return row
-    }
-
-    private fun buildTwoStepRow(item: TwoStepItem, idx: Int): View {
-        val state = runCatching { item.readState(this) }.getOrNull()
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(if (idx % 2 == 0) BG else ROW_ALT)
-            setPadding(px(8), px(7), px(4), px(7))
-        }
-
-        val infoCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val stateSuffix = when (state) {
-            true -> " [ON]"
-            false -> " [OFF]"
-            null -> ""
-        }
-        infoCol.addView(TextView(this).apply {
-            text = "${item.name}$stateSuffix"
-            setTextColor(if (state == true) ACCENT else TEXT_PRI)
-            textSize = 11.5f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-        })
-        infoCol.addView(TextView(this).apply {
-            text = item.subtitle
-            setTextColor(TEXT_SEC)
-            textSize = 9.5f
-            typeface = Typeface.MONOSPACE
-        })
-        row.addView(infoCol)
-
-        val posLabel = if (item.kind == TwoStepKind.ON_OFF) "ON" else "OPEN"
-        val negLabel = if (item.kind == TwoStepKind.ON_OFF) "OFF" else "CLOSE"
-
-        val posBg = if (state == true) GREEN else SURFACE
-        val posFg = if (state == true) BG else GREEN
-        val negBg = if (state == false) OFF_BG else SURFACE
-        val negFg = if (state == false) DANGER else TEXT_PRI
-
-        row.addView(makeBtn(posLabel, posFg, posBg) { runItem(item, true) })
-        row.addView(makeBtn(negLabel, negFg, negBg) { runItem(item, false) })
-        return row
-    }
-
-    private fun showBenchReport(report: String) {
-        val body = report.ifBlank { "No bench report yet. Tap COMPLEX first." }
-        val tv = TextView(this).apply {
-            text = body
-            setTextColor(TEXT_PRI)
-            textSize = 9.5f
-            typeface = Typeface.MONOSPACE
-            setTextIsSelectable(true)
-            setPadding(px(10), px(8), px(10), px(8))
-        }
-        val sv = ScrollView(this).apply {
-            setBackgroundColor(BG)
-            addView(tv)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Bench Report")
-            .setView(sv)
-            .setPositiveButton("Copy") { _, _ ->
-                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                cm.setPrimaryClip(android.content.ClipData.newPlainText("bench_report", body))
-                resultLine.text = "Bench report copied (${body.length} chars)"
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    private fun showTeachPromptDialog() {
-        val input = EditText(this).apply {
-            hint = "Voice phrase (e.g. open camera click picture)"
-            setSingleLine(true)
-        }
-        AlertDialog.Builder(this)
-            .setTitle("Teach New Multi-Step Task")
-            .setMessage("Start Gemini Voice Live guide. Gemini executes only what you guide, then saves it to bare-metal O(1) list.")
-            .setView(input)
-            .setPositiveButton("Start Teach") { _, _ ->
-                val phrase = input.text?.toString()?.trim().orEmpty()
-                if (phrase.isNotEmpty()) {
-                    GeminiLearnerService.startManualTeachSession(this, phrase)
-                    moveTaskToBack(true)
-                }
-            }
-            .setNegativeButton("Cancel", null)
-            .show()
-    }
-
-    private fun showManageVoicesDialog(rec: CommandRecord) {
-        val input = EditText(this).apply {
-            hint = "Add voice phrases (comma separated)"
-            setSingleLine(true)
-        }
-        val existing = rec.allPhrases().joinToString("\n• ", prefix = "• ")
-        AlertDialog.Builder(this)
-            .setTitle("Voice Commands: ${rec.triggerName}")
-            .setMessage("Bound voice phrases (all trigger at O(1) speed):\n$existing\n\nAdd more phrases separated by commas:")
-            .setView(input)
-            .setPositiveButton("Bind Phrases") { _, _ ->
-                val raw = input.text?.toString().orEmpty()
-                val extras = raw.split(",").map { it.trim() }.filter { it.isNotEmpty() }
-                if (extras.isNotEmpty()) {
-                    CommandRegistry.addVoiceAliases(rec.id, extras)
-                    FastVoiceService.refreshCommands()
-                    resultLine.text = "Bound ${extras.size} new voice phrase(s) to '${rec.triggerName}'"
-                }
-            }
-            .setNegativeButton("Close", null)
-            .show()
-    }
-
-    private fun runItem(item: TwoStepItem, turnOnOrOpen: Boolean) {
-        val verb = if (item.kind == TwoStepKind.ON_OFF) {
-            if (turnOnOrOpen) "ON" else "OFF"
-        } else {
-            if (turnOnOrOpen) "OPEN" else "CLOSE"
-        }
-        resultLine.text = "Running: ${item.name} $verb ..."
-        execPool.execute {
-            val res = TwoStepCommands.execute(this, item, turnOnOrOpen)
-            runOnUiThread {
-                val status = if (res.ok) "OK" else "FAIL"
-                resultLine.text = "$status [${res.method}, ${res.latencyMs}ms] ${item.name} $verb -> ${res.detail}"
-                window.decorView.postDelayed({ renderList() }, 250L)
-            }
-        }
-    }
-
-    private fun makeBtn(
-        label: String,
-        fg: Int,
-        bg: Int,
-        weight: Float = 0f,
-        onClick: () -> Unit
-    ): Button = Button(this).apply {
-        text = label
-        setTextColor(fg)
-        setBackgroundColor(bg)
-        textSize = 10f
-        typeface = Typeface.MONOSPACE
-        setTypeface(typeface, Typeface.BOLD)
-        minHeight = 0
-        minimumHeight = 0
-        minWidth = 0
-        minimumWidth = 0
-        setPadding(px(8), px(6), px(8), px(6))
-        layoutParams = if (weight > 0f) {
-            LinearLayout.LayoutParams(0, px(34), weight).apply { marginEnd = px(4) }
-        } else {
-            LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, px(30)).apply { marginStart = px(4) }
-        }
-        setOnClickListener { onClick() }
     }
 }

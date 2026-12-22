@@ -111,6 +111,25 @@ class MainActivity : Activity() {
     private var orb: ArmedOrbView? = null
     private var qDock: QDock? = null
 
+    private var pausedTheme: Int? = null
+    private var askedShizuku = false
+
+    private fun themeSignature(): Int = with(QHotTheme) {
+        listOf(bg, surface, rowAlt, accent, green, offBg, warn, danger, textPri, textSec, cardStroke,
+            orbAccent, orbCoreLight, orbCoreMid, orbCoreDeep, orbHalo).hashCode()
+    }
+
+    private fun askShizukuPermission() {
+        runCatching {
+            if (!askedShizuku && rikka.shizuku.Shizuku.pingBinder() &&
+                rikka.shizuku.Shizuku.checkSelfPermission() != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                askedShizuku = true
+                rikka.shizuku.Shizuku.requestPermission(104)
+            }
+        }
+    }
+
     private val hotThemeListener: (Boolean) -> Unit = { layoutChanged ->
         runOnUiThread {
             orb?.applyHotTheme()
@@ -234,6 +253,10 @@ class MainActivity : Activity() {
     override fun onResume() {
     super.onResume()
     qDock?.onResume()
+    // Redraw if a hot push changed colours while Q was in the background.
+    if (pausedTheme != null && pausedTheme != themeSignature()) window.decorView.post { recreate() }
+    pausedTheme = null
+    askShizukuPermission()
     QHotTheme.addListener(hotThemeListener)
     QAutoUpdater.kickNow(applicationContext)
     refreshSystemBadgesAsync()
@@ -247,6 +270,7 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        pausedTheme = themeSignature()
         QHotTheme.removeListener(hotThemeListener)
         mainHandler.removeCallbacks(clockTicker)
     }

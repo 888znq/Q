@@ -7,6 +7,7 @@ import android.os.Looper
 import android.util.Log
 import android.widget.Toast
 import com.q.app.fastvoice.ShizukuShell
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONObject
@@ -196,6 +197,9 @@ object QAutoUpdater {
             val size = json.optLong("size", -1L)
 
             if (remoteCode <= instCode || apkUrl.isBlank()) return
+            // Install only APKs from this repo's releases, whatever the database says.
+            val trusted = "https://github.com/888znq/Q/releases/download/"
+            if (apkUrl.toHttpUrlOrNull()?.toString()?.startsWith(trusted) != true) return
 
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
             val lastAttemptVer = prefs.getLong(KEY_LAST_VER, 0L)

@@ -49,7 +49,8 @@ class ArmedOrbView(context: Context) : View(context) {
 
         private var floatT = 0f
     private var orbit = 0f
-        private val wavePath = android.graphics.Path()
+                private val wavePath = android.graphics.Path()
+        private val liquidPath = android.graphics.Path()
     private val waveSpin = floatArrayOf(3f, -4f, 5f)
 
         private val starCount = 120
@@ -232,18 +233,26 @@ class ArmedOrbView(context: Context) : View(context) {
 
                                         drawWaves(canvas, dim, squeeze)
 
-                    canvas.save()
+                                        canvas.save()
                     canvas.scale(coreR / r, coreR / r, cx, cy)
+                    val liquidAmp = when (mode) {
+                        Mode.OFF -> 0.025f
+                        Mode.ARMED -> 0.07f
+                        Mode.LIVE -> 0.11f
+                    } + 0.09f * burst + 0.05f * charge
+                    buildLiquid(liquidAmp)
                     core.alpha = (255f * dim).toInt()
-                    canvas.drawCircle(cx, cy, r, core)
+                    canvas.drawPath(liquidPath, core)
                     rim.alpha = (255f * dim).toInt()
-                    canvas.drawCircle(cx, cy, r, rim)
+                    canvas.drawPath(liquidPath, rim)
                     spec.alpha = (255f * dim).toInt()
+                    canvas.save()
+                    canvas.translate(r * liquidAmp * sin(floatT * 2f), r * liquidAmp * cos(floatT * 2.6f))
                     canvas.drawCircle(cx - r * 0.35f, cy - r * 0.42f, r * 0.38f, spec)
                     canvas.restore()
-
-                                        flash.alpha = (165f * burst * burst + 60f * charge).toInt().coerceIn(0, 255)
-                    if (flash.alpha > 0) canvas.drawCircle(cx, cy, coreR, flash)
+                    flash.alpha = (165f * burst * burst + 60f * charge).toInt().coerceIn(0, 255)
+                    if (flash.alpha > 0) canvas.drawPath(liquidPath, flash)
+                    canvas.restore()
                     canvas.restore()
 
                     if (mode != Mode.OFF || burst > 0f || charging || charge > 0.01f) {
@@ -277,6 +286,22 @@ class ArmedOrbView(context: Context) : View(context) {
                         canvas.drawPath(wavePath, ring)
                     }
                 }
+
+        /** Wobbling droplet outline used to draw the core as a liquid sphere. */
+    private fun buildLiquid(amp: Float) {
+        liquidPath.rewind()
+        for (i in 0 until 96) {
+            val a = i * (TAU / 96f)
+            val wobble = 0.55f * sin(2f * a + floatT * 2f) +
+                0.3f * sin(3f * a - floatT * 2.6f) +
+                0.15f * sin(5f * a + floatT * 3.4f)
+            val rad = r * (1f + amp * wobble)
+            val x = cx + cos(a) * rad
+            val y = cy + sin(a) * rad
+            if (i == 0) liquidPath.moveTo(x, y) else liquidPath.lineTo(x, y)
+        }
+        liquidPath.close()
+    }
 
     private fun drawArcs(canvas: Canvas, radius: Float, start: Float, count: Int, sweep: Float, width: Float, alphaValue: Float) {
         ring.strokeWidth = width

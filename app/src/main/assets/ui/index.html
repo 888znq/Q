@@ -3903,7 +3903,8 @@
     -webkit-tap-highlight-color: transparent;
   }
     #homeOrb[hidden] { display: none !important; }
-    #homeOrb .ho-orb {
+        #homeOrb .ho-orb {
+      filter: grayscale(1) sepia(1) saturate(5) hue-rotate(140deg);
       position: relative;
       width: min(64vw, 64vh, 280px);
       aspect-ratio: 1 / 1;

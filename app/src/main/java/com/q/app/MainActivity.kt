@@ -197,6 +197,7 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (PermGateActivity.gate(this)) return
         dp = resources.displayMetrics.density
 
         QHotTheme.init(applicationContext)
@@ -252,6 +253,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
     super.onResume()
+    if (PermGateActivity.gate(this)) return
     qDock?.onResume()
     // Redraw if a hot push changed colours while Q was in the background.
     if (pausedTheme != null && pausedTheme != themeSignature()) window.decorView.post { recreate() }

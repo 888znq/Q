@@ -50,6 +50,7 @@ object PatchOrchestrator {
     private var btnPayloadRef: Button? = null
     private var onFlashRef: ((String, String, String) -> Unit)? = null
     private var bridge: AiWebBridge? = null
+    private val bridges = mutableMapOf<WebView, AiWebBridge>()
     private var dpVal: Float = 1f
 
     private var activeRepo = "FFTBOT"
@@ -102,17 +103,7 @@ object PatchOrchestrator {
         )
 
         // Attach headless AI WebView bridge
-        val b = AiWebBridge(
-            webView = bottomWebView,
-            onReadyDetected = { reply -> handleAiReady(reply) },
-            onPullDetected = { specs -> handleAiPull(specs) },
-            onPatchDetected = { raw -> handleAiPatch(raw) },
-            onNonPatchReply = { preview -> handleNonPatchReply(preview) },
-            onStreamProgress = { chars -> handleAiStream(chars) },
-            onBridgeError = { reason -> handleLoopError("AI BRIDGE ERROR", reason) }
-        )
-        b.attach()
-        bridge = b
+        bridge = prepareAiView(bottomWebView)
 
         // Wire Red/Cyan Payload Button (Tap = Step 1 Init or Step 3 3-in-1 Payload | Long-Press = Diagnostics)
         btnPayload.setOnClickListener { triggerPayload() }
@@ -125,7 +116,7 @@ object PatchOrchestrator {
         (loopFill.parent as? View)?.setOnClickListener { showControlDrawer() }
 
         // Stop periodic sync cleanly if activity view detaches
-        bottomWebView.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
+        loopFill.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) {}
             override fun onViewDetachedFromWindow(v: View) {
                 hotCacheRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -139,6 +130,31 @@ object PatchOrchestrator {
         log("DEV_HUB v4.0 armed (repo=$activeRepo)")
         startHotCacheAutoSync()
     }
+
+    /** Each AI session has its own WebView, so each one gets its own bridge. */
+    fun prepareAiView(web: WebView): AiWebBridge = bridges.getOrPut(web) {
+        AiWebBridge(
+            webView = web,
+            onReadyDetected = { reply -> handleAiReady(reply) },
+            onPullDetected = { specs -> handleAiPull(specs) },
+            onPatchDetected = { raw -> handleAiPatch(raw) },
+            onNonPatchReply = { preview -> handleNonPatchReply(preview) },
+            onStreamProgress = { chars -> handleAiStream(chars) },
+            onBridgeError = { reason -> handleLoopError("AI BRIDGE ERROR", reason) }
+        ).also { it.attach() }
+    }
+
+    fun useAiView(web: WebView) {
+        onAiProviderSwitched()
+        bottomWebViewRef = web
+        bridge = prepareAiView(web)
+    }
+
+    fun forgetAiView(web: WebView) {
+        bridges.remove(web)
+    }
+
+    fun isBusy(): Boolean = busy.get()
 
     fun onAiProviderSwitched() {
         bridge?.stopWatching()

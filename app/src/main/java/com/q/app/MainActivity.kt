@@ -24,6 +24,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
 import android.webkit.SslErrorHandler
@@ -32,7 +33,6 @@ import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
-import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -82,6 +82,7 @@ class MainActivity : Activity() {
     private lateinit var bottomPane: LinearLayout
     private lateinit var topWebView: WebView
     private lateinit var bottomWebView: WebView
+    private lateinit var sessions: SessionCloner
     private lateinit var topStatusPill: TextView
     private lateinit var splitterHandle: View
     private lateinit var urlInput: EditText
@@ -119,11 +120,10 @@ class MainActivity : Activity() {
         } else {
             rawTopUrl
         }
-        val savedBottomUrl = prefs.getString(KEY_BOTTOM_URL, DEFAULT_BOTTOM_URL) ?: DEFAULT_BOTTOM_URL
-
         val root = ZoomObservingFrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#000000"))
             fitsSystemWindows = true
+            isFocusableInTouchMode = true
         }
 
         val appCol = LinearLayout(this).apply {
@@ -227,18 +227,36 @@ class MainActivity : Activity() {
             )
         }
 
-        bottomWebView = WebView(this).apply {
-            SessionCloner.use(this)
-            setBackgroundColor(Color.parseColor("#05070D"))
+        val aiHost = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 0,
                 1f
             )
-            configureWebView(this, isBottomAi = true)
-            attachReflowPinchZoom(this, isTop = false)
         }
-        bottomPane.addView(bottomWebView)
+        // Earlier builds kept a "locked site"; carry it over as the page new sessions open.
+        val sessionPrefs = getSharedPreferences("q_sessions", Context.MODE_PRIVATE)
+        sessionPrefs.getString("site", null)?.let {
+            prefs.edit().putString(KEY_BOTTOM_URL, it).apply()
+            sessionPrefs.edit().remove("site").apply()
+        }
+        sessions = SessionCloner(
+            activity = this,
+            host = aiHost,
+            build = { buildAiWebView(it) },
+            home = { prefs.getString(KEY_BOTTOM_URL, DEFAULT_BOTTOM_URL) ?: DEFAULT_BOTTOM_URL },
+            canSwitch = { !PatchOrchestrator.isBusy() },
+            onShow = { web ->
+                bottomWebView = web
+                urlInput.clearFocus()
+                urlInput.setText(web.url.orEmpty())
+                PatchOrchestrator.useAiView(web)
+                applyReflowZoom(false, bottomZoomPct, persist = false, notifyResize = true)
+            },
+            onDrop = { PatchOrchestrator.forgetAiView(it) }
+        )
+        bottomWebView = sessions.initial()
+        bottomPane.addView(aiHost)
 
         // AI URL Bar + Go (Long-press for AI presets) + Logout
         val urlBar = LinearLayout(this).apply {
@@ -252,7 +270,9 @@ class MainActivity : Activity() {
             )
         }
 
+        val savedBottomUrl = prefs.getString(KEY_BOTTOM_URL, DEFAULT_BOTTOM_URL) ?: DEFAULT_BOTTOM_URL
         urlInput = EditText(this).apply {
+            setSelectAllOnFocus(true)
             setText(savedBottomUrl)
             hint = "https://gemini.google.com"
             setHintTextColor(Color.parseColor("#64748B"))
@@ -294,20 +314,14 @@ class MainActivity : Activity() {
         }
         urlBar.addView(btnGo)
 
-        val btnLogout = makeBarActionBtn("\uD83E\uDDF9 Logout", "#E9D5FF", "#241440", "#7C3AED", 10) {
-            logoutCurrentAi(wipeAllCookies = false)
+        val btnReload = makeBarActionBtn("\u21BB", "#E9D5FF", "#241440", "#7C3AED", 12) {
+            bottomWebView.reload()
         }.apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                px(34)
-            )
-            setOnLongClickListener {
-                logoutCurrentAi(wipeAllCookies = true)
-                true
-            }
+            textSize = 16f
+            layoutParams = LinearLayout.LayoutParams(px(40), px(34))
         }
-        urlBar.addView(btnLogout)
-        urlBar.visibility = View.GONE
+        urlBar.addView(btnReload)
+
         bottomPane.addView(urlBar)
 
         // 3dp Thin Patching Loop Progress Strip
@@ -389,28 +403,17 @@ class MainActivity : Activity() {
         btnShot.tag = "q_shot"
         (btnShot.layoutParams as? LinearLayout.LayoutParams)?.marginEnd = px(4)
 
-        var aiProviderIdx = BottomBarIcons.indexForUrl(savedBottomUrl)
-        val btnAiToggle = BottomBarIcons.makeAiToggleButton(this, dp, aiProviderIdx) { aiBtn ->
-            aiProviderIdx = (aiProviderIdx + 1) % BottomBarIcons.PROVIDERS.size
-            val next = BottomBarIcons.PROVIDERS[aiProviderIdx]
-            BottomBarIcons.applyAiVisual(aiBtn, aiProviderIdx, dp)
-            loadBottomUrl(next.url)
-            PatchOrchestrator.onAiProviderSwitched()
-            flash(next.name.uppercase(), next.url, next.tone)
+        val btnSwitch = makeEqualControlBtn("", "#FFFFFF", "#111827", "#334155") {}.apply {
+            textSize = 18f; (layoutParams as LinearLayout.LayoutParams).marginEnd = 0
         }
-        btnAiToggle.setOnLongClickListener {
-            bottomWebView.reload()
-            flash("AI RELOADING", BottomBarIcons.PROVIDERS[aiProviderIdx].name, "cyan")
-            true
+        sessions.bindSwitch(btnSwitch)
+
+        val btnChat = makeEqualControlBtn("\uD83D\uDCCB", "#E2E8F0", "#111827", "#334155") {
+            if (PatchOrchestrator.isBusy()) flash("PATCH RUNNING", "Extract when it finishes", "amber")
+            else ChatExtractor.extract(this@MainActivity, bottomWebView)
         }
-        val btnLogoutIcon = BottomBarIcons.makeLogoutIconButton(
-            this,
-            dp,
-            onTap = { btnLogout.performClick() },
-            onHold = { btnLogout.performLongClick() }
-        )
-        btnGroup.addView(btnAiToggle)
-        btnGroup.addView(btnLogoutIcon)
+        btnGroup.addView(btnChat)
+        btnGroup.addView(btnSwitch)
         bottomBar.addView(btnGroup)
 
         appCol.addView(bottomBar)
@@ -454,7 +457,6 @@ class MainActivity : Activity() {
         flashLayer.addView(flashBox)
         root.addView(flashLayer)
 
-        BottomBarZoomSync.attach(this, root, bottomWebView, bottomBar, dp)
         PatchOrchestrator.attach(
             activity = this,
             topWebView = topWebView,
@@ -465,15 +467,29 @@ class MainActivity : Activity() {
             dp = dp,
             onFlash = { t, s, c -> flash(t, s, c) }
         )
+        BarSizer.attach(bottomBar, urlInput.parent as android.view.ViewGroup) { bottomZoomPct }
+        btnShot.visibility = android.view.View.GONE
         setContentView(root)
-        PaneSwitcher.attach(this, topWebView, bottomWebView)
         syncMicBtn()
         syncPayloadBtn()
 
         // Load real endpoints into Top and Bottom WebViews
         showTopStatus("LOADING ${shortHost(savedTopUrl)}...", isError = false, autoHideMs = 0L)
         topWebView.loadUrl(savedTopUrl)
-        bottomWebView.loadUrl(SessionCloner.site(this) ?: savedBottomUrl)
+        bottomWebView.loadUrl(savedBottomUrl)
+    }
+
+    private fun buildAiWebView(sessionId: Int): WebView = WebView(this).apply {
+        SessionCloner.applyProfile(this, sessionId)
+        setBackgroundColor(Color.parseColor("#05070D"))
+        layoutParams = FrameLayout.LayoutParams(
+            FrameLayout.LayoutParams.MATCH_PARENT,
+            FrameLayout.LayoutParams.MATCH_PARENT
+        )
+        configureWebView(this, isBottomAi = true)
+        attachReflowPinchZoom(this, isTop = false)
+        // The patch bridge has to be added before the first page load.
+        PatchOrchestrator.prepareAiView(this)
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -632,14 +648,22 @@ class MainActivity : Activity() {
                 if (!isBottomAi) {
                     topHadError = false
                     showTopStatus("CONNECTING ${shortHost(url)}...", isError = false, autoHideMs = 0L)
-                } else if (!url.isNullOrBlank() && !urlInput.hasFocus()) {
+                } else if (view === bottomWebView && !url.isNullOrBlank() && !urlInput.hasFocus()) {
+                    urlInput.setText(url)
+                }
+            }
+
+            // Sites like ChatGPT change the address without loading a new page.
+            override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+                super.doUpdateVisitedHistory(view, url, isReload)
+                if (isBottomAi && view === bottomWebView && !url.isNullOrBlank() && !urlInput.hasFocus()) {
                     urlInput.setText(url)
                 }
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
-                CookieManager.getInstance().flush()
+                view?.let { SessionCloner.cookies(it).flush() }
                 val isTop = !isBottomAi
                 val savedZoom = if (isTop) topZoomPct else bottomZoomPct
                 if (savedZoom != 100) {
@@ -653,7 +677,7 @@ class MainActivity : Activity() {
                     if (!topHadError) {
                         showTopStatus("LIVE \u00B7 ${shortHost(url)}", isError = false, autoHideMs = 1400L)
                     }
-                } else if (!url.isNullOrBlank() && !urlInput.hasFocus()) {
+                } else if (view === bottomWebView && !url.isNullOrBlank() && !urlInput.hasFocus()) {
                     urlInput.setText(url)
                 }
             }
@@ -809,7 +833,15 @@ class MainActivity : Activity() {
     }
 
     private fun loadBottomUrl(raw: String) {
-        val target = normalizeUrl(raw) ?: return
+        val text = raw.trim()
+        val isSearch = !text.startsWith("http", ignoreCase = true) && (text.contains(' ') || !text.contains('.'))
+        val target = if (isSearch && text.isNotEmpty()) {
+            "https://www.google.com/search?q=" + Uri.encode(text)
+        } else {
+            normalizeUrl(text) ?: return
+        }
+        (getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager)
+            .hideSoftInputFromWindow(urlInput.windowToken, 0)
         urlInput.setText(target)
         urlInput.clearFocus()
         getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -886,38 +918,6 @@ class MainActivity : Activity() {
                 loadTopUrl(next)
             }
             .show()
-    }
-
-    private fun logoutCurrentAi(wipeAllCookies: Boolean) {
-        val current = normalizeUrl(urlInput.text.toString()) ?: bottomWebView.url ?: DEFAULT_BOTTOM_URL
-        if (wipeAllCookies) {
-            CookieManager.getInstance().removeAllCookies {
-                CookieManager.getInstance().flush()
-            }
-            WebStorage.getInstance().deleteAllData()
-            sessionReady = false
-            syncPayloadBtn()
-            bottomWebView.loadUrl(current)
-            flash("COOKIES WIPED", "Cleared all WebView sessions", "amber")
-            return
-        }
-
-        val host = runCatching { Uri.parse(current).host.orEmpty().lowercase() }.getOrDefault("")
-        val logoutUrl = when {
-            host == "google.com" || host.endsWith(".google.com") -> "https://accounts.google.com/Logout"
-            host == "chatgpt.com" || host.endsWith(".chatgpt.com") -> "https://chatgpt.com/auth/logout"
-            host == "claude.ai" || host.endsWith(".claude.ai") -> "https://claude.ai/logout"
-            else -> null
-        }
-
-        if (logoutUrl != null) {
-            sessionReady = false
-            syncPayloadBtn()
-            bottomWebView.loadUrl(logoutUrl)
-            flash("LOGGING OUT", host, "amber")
-        } else {
-            flash("LONG-PRESS LOGOUT", "No preset logout for $host; hold button to wipe cookies", "amber")
-        }
     }
 
     private fun toggleGeminiVoice() {
@@ -1080,7 +1080,12 @@ class MainActivity : Activity() {
         flashHideRunnable?.let { mainHandler.removeCallbacks(it) }
         topStatusHideRunnable?.let { mainHandler.removeCallbacks(it) }
         if (::topWebView.isInitialized) topWebView.destroy()
-        if (::bottomWebView.isInitialized) bottomWebView.destroy()
+        if (::sessions.isInitialized) {
+            sessions.all().forEach {
+                PatchOrchestrator.forgetAiView(it)
+                it.destroy()
+            }
+        }
         super.onDestroy()
     }
 }

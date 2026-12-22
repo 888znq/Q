@@ -52,7 +52,7 @@ object BottomBarZoomSync {
     fun attach(
         context: Context,
         root: ZoomObservingFrameLayout,
-        bottomWebView: WebView,
+        bottomWebView: () -> WebView,
         bottomBar: LinearLayout,
         dp: Float
     ) {
@@ -144,11 +144,11 @@ object BottomBarZoomSync {
 
         @Suppress("DEPRECATION")
         fun readWebScale(): Float {
-            val sc = bottomWebView.scale
+            val sc = bottomWebView().scale
             return if (sc > 0.05f) sc else dp
         }
 
-        var lastTextZoom = bottomWebView.settings.textZoom
+        var lastTextZoom = bottomWebView().settings.textZoom
         var baseWebScale = readWebScale()
         var lastWebScale = baseWebScale
         var usedTextZoom = false
@@ -168,16 +168,16 @@ object BottomBarZoomSync {
         var pinchActive = false
 
         fun isScreenPtInBottom(sx: Float, sy: Float): Boolean {
-            if (bottomWebView.visibility != View.VISIBLE || bottomWebView.width <= 0 || bottomWebView.height <= 0) {
+            if (bottomWebView().visibility != View.VISIBLE || bottomWebView().width <= 0 || bottomWebView().height <= 0) {
                 return false
             }
-            bottomWebView.getLocationOnScreen(wvLoc)
-            return sx >= wvLoc[0] && sx <= wvLoc[0] + bottomWebView.width &&
-                sy >= wvLoc[1] && sy <= wvLoc[1] + bottomWebView.height
+            bottomWebView().getLocationOnScreen(wvLoc)
+            return sx >= wvLoc[0] && sx <= wvLoc[0] + bottomWebView().width &&
+                sy >= wvLoc[1] && sy <= wvLoc[1] + bottomWebView().height
         }
 
         fun syncFromWebViewIfChanged(persist: Boolean): Boolean {
-            val tz = bottomWebView.settings.textZoom
+            val tz = bottomWebView().settings.textZoom
             if (tz != lastTextZoom) {
                 lastTextZoom = tz
                 usedTextZoom = true

@@ -125,6 +125,7 @@ object QAutoUpdater {
         try {
             val rawMeta = fetchJsonText("q_hot/meta.json") ?: return
             val meta = JSONObject(rawMeta)
+            runCatching { QHotUi.pull(context, meta.optString("cfg")) }
             val remoteThemeRev = meta.optLong("themeRev", 0L)
             val remoteUiRev = meta.optLong("uiRev", 0L)
             val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

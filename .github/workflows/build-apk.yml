@@ -4,6 +4,11 @@ on:
   push:
     branches:
       - main
+    paths-ignore:
+      - 'app/src/main/assets/q_theme.json'
+      - 'app/src/main/assets/q_ui.json'
+      - '**.md'
+      - 'bench_report_*.txt'
   workflow_dispatch:
 
 permissions:

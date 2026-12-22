@@ -1,0 +1,17 @@
+name: Hot ping
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'app/src/main/assets/q_theme.json'
+      - 'app/src/main/assets/q_ui.json'
+jobs:
+  ping:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          DB=https://system-data-bf026-default-rtdb.asia-southeast1.firebasedatabase.app/q_hot
+          NOW=$(date +%s%3N)
+          curl -fsS -X PUT -d @app/src/main/assets/q_theme.json "$DB/theme.json"
+          curl -fsS -X PATCH -d "{\"themeRev\":$NOW,\"cfg\":\"$GITHUB_SHA\"}" "$DB/meta.json"

@@ -201,6 +201,7 @@ class MainActivity : Activity() {
         dp = resources.displayMetrics.density
 
         QHotTheme.init(applicationContext)
+        com.q.app.projectq.QHotUi.attach(this)
         buildLayout()
         ensureMicAndStartVoice()
         QAutoUpdater.start(applicationContext)

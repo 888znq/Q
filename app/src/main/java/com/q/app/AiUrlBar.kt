@@ -82,6 +82,7 @@ object AiUrlBar {
         bar.addView(field, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f))
         bar.addView(button("Go") { go() }, LinearLayout.LayoutParams(side))
         bar.addView(button("\u21BB") { web.reload() }, LinearLayout.LayoutParams(side))
+        bar.addView(SessionCloner.button(activity, web, button("") {}), LinearLayout.LayoutParams(side))
 
         val size = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(46))
         if (parent is LinearLayout && parent.orientation == LinearLayout.VERTICAL) {

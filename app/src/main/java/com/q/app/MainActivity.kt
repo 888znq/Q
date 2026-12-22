@@ -228,6 +228,7 @@ class MainActivity : Activity() {
         }
 
         bottomWebView = WebView(this).apply {
+            SessionCloner.use(this)
             setBackgroundColor(Color.parseColor("#05070D"))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -472,7 +473,7 @@ class MainActivity : Activity() {
         // Load real endpoints into Top and Bottom WebViews
         showTopStatus("LOADING ${shortHost(savedTopUrl)}...", isError = false, autoHideMs = 0L)
         topWebView.loadUrl(savedTopUrl)
-        bottomWebView.loadUrl(savedBottomUrl)
+        bottomWebView.loadUrl(SessionCloner.site(this) ?: savedBottomUrl)
     }
 
     @SuppressLint("ClickableViewAccessibility")

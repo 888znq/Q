@@ -436,15 +436,16 @@ class MainActivity : Activity() {
             setPadding(px(12), px(4), px(12), px(4))
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f).apply {
                 marginEnd = px(6)
-            }
-            setOnFocusChangeListener { _, hasFocus ->
-                if (hasFocus && micMode) {
+                        }
+            setOnTouchListener { _, event ->
+                if (event.action == MotionEvent.ACTION_UP && micMode) {
                     liveVoice?.stop()
                     micMode = false
-                    syncMicBtn()
-                }
-            }
-        }
+                                        syncMicBtn()
+                            }
+                            false
+                        }
+                    }
         bottomBar.addView(barPrompt)
 
         val btnGroup = LinearLayout(this).apply {

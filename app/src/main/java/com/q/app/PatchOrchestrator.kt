@@ -210,7 +210,21 @@ object PatchOrchestrator {
         bridges.remove(web)
     }
 
-    fun isBusy(): Boolean = busy.get()
+        fun isBusy(): Boolean = busy.get()
+
+    // Native backstop: the JS watcher dies silently if the AI page reloads or crashes.
+    // A live watcher reports at least every ~35s, so 150s of silence means it is gone.
+    private const val NATIVE_SILENCE_MS = 150_000L
+    private val silenceWatchdog = Runnable {
+        if (busy.get() && currentPhase != PipelinePhase.PHASE_B_APPLYING) {
+            handlePhaseAError("AI_STALLED_NO_OUTPUT", "No signal from AI page for ${NATIVE_SILENCE_MS / 1000}s")
+        }
+    }
+
+    private fun armSilenceWatchdog() {
+        mainHandler.removeCallbacks(silenceWatchdog)
+        mainHandler.postDelayed(silenceWatchdog, NATIVE_SILENCE_MS)
+    }
 
     fun onAiProviderSwitched() {
         bridge?.stopWatching(keepPassive = false)
@@ -245,7 +259,8 @@ object PatchOrchestrator {
     }
 
     // ---- STEP 1: RED ▲ -> Pull DEV_HUB Init Prompt (Repo Map + Today HotCache) -> READY ----
-    private fun runStep1SessionInit() {
+        private fun runStep1SessionInit() {
+        mainHandler.removeCallbacks(silenceWatchdog)
         busy.set(true)
         pullHopCount = 0
         repairAttempts = 0
@@ -321,7 +336,8 @@ object PatchOrchestrator {
             }
         } catch (e: Throwable) {
             Log.w(TAG, "Focus handoff warning: ${e.message}")
-        }
+                }
+        armSilenceWatchdog()
         mainHandler.postDelayed({
             bridge?.injectAndWatch(text, expectMode)
         }, 25L)
@@ -336,7 +352,8 @@ object PatchOrchestrator {
     }
 
     // ---- STEP 3: CYAN ▲ -> Live Trade Telemetry OR Auto-Grep + Deduplicated Slice + 3-in-1 Injection ----
-    private fun runStep3InjectPayload(userPrompt: String) {
+        private fun runStep3InjectPayload(userPrompt: String) {
+        mainHandler.removeCallbacks(silenceWatchdog)
         busy.set(true)
         pullHopCount = 0
         repairAttempts = 0
@@ -407,8 +424,8 @@ object PatchOrchestrator {
                         append(autoSliceText).append("\n\n")
                     }
                     append("[STRICT OUTPUT CONTRACT]\n")
-                    append("- If you need exact lines from another file first, output ONLY:\n")
-                    append(TOK_PULL).append("\nrelative/path:start-end\n").append(TOK_END_PULL).append("\n")
+                                        append("- If you need exact lines from another file first, output ONLY:\n")
+                    append(TOK_PULL).append("\nrelative/path:start-end (or just relative/path for the whole file)\n").append(TOK_END_PULL).append("\n")
                     append("- Otherwise output ONE fenced code block with:\n")
                     append("  ==== FILE: relative/path ====\n")
                     append("  <exact unique OLD lines>\n")
@@ -443,7 +460,8 @@ object PatchOrchestrator {
 
     private fun handlePhaseAHeartbeat(kind: String, chars: Int, generating: Boolean, elapsedMs: Long) {
         if (!busy.get()) return
-        if (currentPhase == PipelinePhase.PHASE_B_APPLYING) return
+                if (currentPhase == PipelinePhase.PHASE_B_APPLYING) return
+        armSilenceWatchdog()
         val sec = (elapsedMs / 1000L).toInt()
         if (kind == "RECOVERED") {
             Log.i(WATCH_TAG, "HEARTBEAT_RECOVERED chars=$chars gen=$generating elapsedSec=$sec")
@@ -460,7 +478,8 @@ object PatchOrchestrator {
     }
 
     private fun handlePhaseASlowWarning(idleSec: Int, totalSec: Int, generating: Boolean) {
-        if (!busy.get() || currentPhase == PipelinePhase.PHASE_B_APPLYING) return
+                if (!busy.get() || currentPhase == PipelinePhase.PHASE_B_APPLYING) return
+        armSilenceWatchdog()
         currentPhase = PipelinePhase.PHASE_A_SLOW
         val label = "Slow (${idleSec}s idle) — still listening for patch..."
         setProgress(currentPct.coerceAtLeast(60), "#F59E0B", label, showBar = true)
@@ -665,7 +684,8 @@ object PatchOrchestrator {
     }
 
     private fun handleAiStream(chars: Int) {
-        if (!busy.get() || currentPhase == PipelinePhase.PHASE_B_APPLYING) return
+                if (!busy.get() || currentPhase == PipelinePhase.PHASE_B_APPLYING) return
+        armSilenceWatchdog()
         currentPhase = PipelinePhase.PHASE_A_GENERATING
         val pct = (54 + (chars / 180).coerceAtMost(18)).coerceIn(54, 72)
         setProgress(pct, "#00F5D4", "Generating patch (${chars}c)...", showBar = true)
@@ -682,7 +702,8 @@ object PatchOrchestrator {
         if (pullHopCount > MAX_PULL_HOPS) {
             handleLoopError("AI_STALLED_NO_OUTPUT", "Exceeded $MAX_PULL_HOPS file-inspection PULL hops", keepPassive = true)
             return
-        }
+                }
+        mainHandler.removeCallbacks(silenceWatchdog)
         currentPhase = PipelinePhase.PHASE_A_PULL
         val firstFile = specs.firstOrNull()?.substringBefore(':')?.takeLast(24).orEmpty()
         setProgress(58, "#A855F7", "Reading file $pullHopCount/$MAX_PULL_HOPS ($firstFile)...", showBar = true)
@@ -691,8 +712,12 @@ object PatchOrchestrator {
 
         io.execute {
             try {
-                val slices = LocalRepoCache.localSliceSpecs(activeRepo, specs)?.also { log("RAM PULL hit (0 GAS)") }
-                    ?: DevHubClient.slice(activeRepo, specs, live = true)
+                                val slices = LocalRepoCache.localSliceSpecs(activeRepo, specs)?.also { log("RAM PULL hit (0 GAS)") }
+                    ?: DevHubClient.slice(
+                        activeRepo,
+                        specs.map { if (Regex(""":\d+-\d+$""").containsMatchIn(it)) it else "$it:1-4000" },
+                        live = true
+                    )
                 val nextRule = if (pullHopCount >= MAX_PULL_HOPS - 1) {
                     "Now output ONLY the final fenced patch block ending with $TOK_END_PATCH."
                 } else {
@@ -779,7 +804,13 @@ object PatchOrchestrator {
         if (!allowApply) {
             Log.i(WATCH_TAG, "IDEMPOTENCY_CHECK hash=${contentHash.take(12)} turn=$turnKey result=DUPLICATE_SKIP")
             log("Duplicate patch skipped (SHA-256 ${contentHash.take(8)})")
-            flash("ALREADY APPLIED", "Skipped duplicate patch (${contentHash.take(6)})", "amber")
+                        flash("ALREADY APPLIED", "Skipped duplicate patch (${contentHash.take(6)})", "amber")
+            // Release the loop unless a real Phase B apply is still running.
+            if (busy.get() && currentPhase != PipelinePhase.PHASE_B_APPLYING) {
+                busy.set(false)
+                currentPhase = PipelinePhase.IDLE
+                setProgress(30, "#10B981", "Duplicate patch skipped", showBar = true, autoHideMs = 4000L)
+            }
             return
         }
 
@@ -1096,7 +1127,8 @@ object PatchOrchestrator {
         if (snapshot.isEmpty()) {
             flash("NOTHING TO ROLLBACK", "No committed patch in this session yet", "amber")
             return
-        }
+                }
+        mainHandler.removeCallbacks(silenceWatchdog)
         busy.set(true)
         setProgress(50, "#F59E0B", "Rolling back ${snapshot.size} file(s)...", showBar = true)
         flash("ROLLBACK STARTED", "Restoring ${snapshot.size} file(s)...", "amber")
@@ -1289,7 +1321,8 @@ object PatchOrchestrator {
                         if (pending != null) {
                             applyPendingLatePatch()
                         } else {
-                            busy.set(true)
+                                                        busy.set(true)
+                            armSilenceWatchdog()
                             flash("CAPTURING PATCH", "Reading latest AI reply on page...", "purple")
                             bridge?.captureLatestFromPage()
                         }

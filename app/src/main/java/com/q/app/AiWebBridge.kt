@@ -176,8 +176,16 @@ class AiWebBridge(
 
               function deepText(el){
                 if(!el) return '';
-                var t = (el.innerText || '').trim();
-                if(t) return t;
+                var hasShadow = !!el.shadowRoot;
+                if(!hasShadow){
+                  try {
+                    var all = el.querySelectorAll('*');
+                    for(var s=0;s<all.length;s++){
+                      if(all[s].shadowRoot){ hasShadow = true; break; }
+                    }
+                  } catch(_) {}
+                }
+                if(!hasShadow) return (el.innerText || el.textContent || '').trim();
                 var parts = [];
                 (function walk(node){
                   if(!node) return;
@@ -186,8 +194,11 @@ class AiWebBridge(
                     if(v) parts.push(v);
                     return;
                   }
-                  if(node.tagName === 'SCRIPT' || node.tagName === 'STYLE') return;
-                  if(node.shadowRoot) walk(node.shadowRoot);
+                  if(node.nodeType === 1){
+                    var tag = node.tagName;
+                    if(tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SVG' || tag === 'NOSCRIPT') return;
+                    if(node.shadowRoot) walk(node.shadowRoot);
+                  }
                   var ch = node.childNodes || [];
                   for(var i=0;i<ch.length;i++) walk(ch[i]);
                 })(el);
@@ -403,6 +414,7 @@ class AiWebBridge(
                 var stableTicks = 0;
                 var loggedFirstChunk = false;
                 var loggedDomDiag = false;
+                var loggedReadyDiag = false;
                 var done = false;
 
                 window.__Q_AI_POLL = setInterval(function(){
@@ -431,24 +443,41 @@ class AiWebBridge(
 
                   if(!loggedFirstChunk && txt.length > 15){
                     loggedFirstChunk = true;
-                    if(window.QAiBridge) window.QAiBridge.onDebug('Stream started (nodes=' + nodes.length + ', len=' + txt.length + ')');
+                    if(window.QAiBridge) window.QAiBridge.onDebug('Stream started (nodes=' + nodes.length + ', len=' + txt.length + '): ' + txt.slice(0, 90).replace(/\s+/g, ' '));
                   }
 
                   if(txt.length !== lastLen){
                     lastLen = txt.length;
                     stableTicks = 0;
-                    if(window.QAiBridge) window.QAiBridge.onStream(lastLen);
+                    try { if(window.QAiBridge) window.QAiBridge.onStream(lastLen); } catch(se) {
+                      if(window.QAiBridge) window.QAiBridge.onDebug('onStream err: ' + se);
+                    }
                   } else {
                     stableTicks++;
                   }
 
-                  var busy = isGenerating();
+                  var busy = false;
+                  try { busy = isGenerating(); } catch(ge) {
+                    if(window.QAiBridge) window.QAiBridge.onDebug('isGenerating err: ' + ge);
+                  }
                   if(MODE === 'READY'){
-                    if((/\bREADY\s*\(/i.test(txt) && (!busy || stableTicks >= 4)) || (!busy && /\bREADY\b/i.test(txt) && !/weighing|thinking|format/i.test(txt))){
+                    var readyTxt = txt;
+                    if(!/READY\s*\(/i.test(readyTxt) && nodes.length > 1){
+                      for(var ri = nodes.length - 2; ri >= 0; ri--){
+                        var cand = deepText(nodes[ri]);
+                        if(/READY\s*\(/i.test(cand)){ readyTxt = cand; break; }
+                      }
+                    }
+                    var hasReadyParen = /READY\s*\(/i.test(readyTxt);
+                    var hasReadyWord  = /\bREADY\b/i.test(readyTxt) && !/weighing|thinking|format/i.test(readyTxt);
+                    if((hasReadyParen && (!busy || stableTicks >= 3)) || (!busy && hasReadyWord)){
                       done = true;
                       clearInterval(window.__Q_AI_POLL);
                       window.__Q_AI_POLL = null;
-                      if(window.QAiBridge) window.QAiBridge.onReady(txt.slice(0, 400));
+                      if(window.QAiBridge) window.QAiBridge.onReady(readyTxt.slice(0, 400));
+                    } else if(!loggedReadyDiag && elapsed > 6000){
+                      loggedReadyDiag = true;
+                      if(window.QAiBridge) window.QAiBridge.onDebug('READY wait (6s, busy=' + busy + ', ticks=' + stableTicks + ', len=' + readyTxt.length + '): ' + readyTxt.slice(0, 120).replace(/\s+/g, ' '));
                     }
                     return;
                   }

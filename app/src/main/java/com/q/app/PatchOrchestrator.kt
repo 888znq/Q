@@ -584,6 +584,7 @@ object PatchOrchestrator {
                         }
                         hotCacheIo.execute {
                             try {
+                                DevHubClient.emitThirdEyeAsync(if (dt <= 400L) "OK" else "DRIFT", "L4", "P20", "E06", "S1", dt, "HOT-APPLY live ${dt}ms: ${files.map { it.path }}")
                                 val tPush = System.currentTimeMillis()
                                 val pr = DevHubClient.pushRenderDevPatch()
                                 if (pr.optBoolean("ok", false)) {

@@ -1,4 +1,4 @@
-﻿package com.q.app
+package com.q.app
 
 import android.net.Uri
 import android.util.Log
@@ -135,14 +135,49 @@ object DevHubClient {
             }
         }
     }
+    private const val THIRD_EYE_FB_URL =
+        "https://system-data-bf026-default-rtdb.asia-southeast1.firebasedatabase.app/third_eye_audit/fft/events.json"
+
+    fun emitThirdEyeAsync(
+        level: String,
+        loop: String,
+        quantumId: String,
+        edgeId: String,
+        nodeId: String,
+        ms: Long? = null,
+        msg: String
+    ) {
+        Thread {
+            try {
+                val obj = JSONObject()
+                    .put("ts", System.currentTimeMillis())
+                    .put("workspace", "fft")
+                    .put("level", level)
+                    .put("loop", loop)
+                    .put("quantumId", quantumId)
+                    .put("edgeId", edgeId)
+                    .put("nodeId", nodeId)
+                    .put("msg", msg)
+                if (ms != null) obj.put("ms", ms)
+                val media = "application/json; charset=utf-8".toMediaType()
+                val req = Request.Builder().url(THIRD_EYE_FB_URL).post(obj.toString().toRequestBody(media)).build()
+                http.newCall(req).execute().close()
+            } catch (_: Throwable) {}
+        }.start()
+    }
+
     fun fetchRenderTrade(): JSONObject {
+        val t0 = System.currentTimeMillis()
         val url = FFTBOT_RENDER_URL.trimEnd('/') + "/trade"
         val req = Request.Builder().url(url).get().build()
         http.newCall(req).execute().use { resp ->
             val raw = resp.body?.string().orEmpty()
+            val dt = System.currentTimeMillis() - t0
             if (!resp.isSuccessful) {
+                emitThirdEyeAsync("ERR", "L3", "P11", "E06", "S1", dt, "Direct /trade HTTP ${resp.code}")
                 throw IllegalStateException("Render /trade HTTP ${resp.code}: ${raw.take(160)}")
             }
+            emitThirdEyeAsync(if (dt <= 250L) "OK" else "DRIFT", "L3", "P11", "E06", "S1", dt, "Direct /trade OK (${dt}ms)")
             return JSONObject(raw)
         }
     }

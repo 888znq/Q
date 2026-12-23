@@ -10,3 +10,12 @@
 -keepclassmembers class * {
     @android.webkit.JavascriptInterface <methods>;
 }
+
+# Hawkeye + Shizuku keep rules
+-keep class rikka.shizuku.** { *; }
+-dontwarn rikka.shizuku.**
+-keep class com.q.app.** { *; }
+
+-keep class moe.shizuku.** { *; }
+-keepclassmembers class rikka.shizuku.Shizuku { *; }
+-dontwarn moe.shizuku.**

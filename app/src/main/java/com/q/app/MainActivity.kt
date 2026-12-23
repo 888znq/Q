@@ -1,4 +1,4 @@
-﻿package com.q.app
+package com.q.app
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -322,6 +322,20 @@ class MainActivity : Activity() {
         }
         urlBar.addView(btnReload)
 
+        val btnHawkeye = makeBarActionBtn("\uD83D\uDC41", "#00F5D4", "#0B1020", "#00F5D4", 8) {
+            HawkeyeUi.showInspector(this@MainActivity)
+        }.apply {
+            textSize = 13f
+            minWidth = px(36)
+            setPadding(px(6), 0, px(6), 0)
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, px(34)).apply { marginStart = px(6) }
+            setOnLongClickListener {
+                startActivity(android.content.Intent(this@MainActivity, PermGateActivity::class.java).putExtra(PermGateActivity.EXTRA_MANUAL_INSPECT, true))
+                true
+            }
+        }
+        urlBar.addView(btnHawkeye)
+
         bottomPane.addView(urlBar)
 
         // 3dp Thin Patching Loop Progress Strip
@@ -467,6 +481,18 @@ class MainActivity : Activity() {
             dp = dp,
             onFlash = { t, s, c -> flash(t, s, c) }
         )
+        HawkeyeEngine.attachActivity(this) { st, pending ->
+            val hex = when {
+                st == "B" -> "#FF2E5B"
+                st == "D" || pending > 0 -> "#F59E0B"
+                st == "O" -> "#10B981"
+                else -> "#00F5D4"
+            }
+            val badge = if (pending > 0) (if (pending > 9) "9+" else "$pending") else ""
+            btnHawkeye.text = "\uD83D\uDC41$badge"
+            btnHawkeye.background = roundedBg(if (pending > 0) "#1F1218" else "#0B1020", hex, 8f)
+            btnHawkeye.setTextColor(Color.parseColor(hex))
+        }
         BarSizer.attach(bottomBar, urlInput.parent as android.view.ViewGroup) { bottomZoomPct }
         btnShot.visibility = android.view.View.GONE
         setContentView(root)
@@ -723,6 +749,7 @@ class MainActivity : Activity() {
                     topHadError = true
                     val desc = error?.description?.toString() ?: "Load failed"
                     showTopStatus("ERR: $desc \u00B7 TAP TO EDIT URL", isError = true, autoHideMs = 0L)
+                    HawkeyeEngine.reportWebViewError("TOP", request.url?.toString(), desc)
                 }
             }
 
@@ -736,6 +763,7 @@ class MainActivity : Activity() {
                     topHadError = true
                     val code = errorResponse?.statusCode ?: 0
                     showTopStatus("HTTP $code (${shortHost(request.url?.toString())}) \u00B7 TAP URL", isError = true, autoHideMs = 0L)
+                    if (code >= 500) HawkeyeEngine.reportWebViewError("TOP_HTTP", request.url?.toString(), "HTTP $code")
                 }
             }
 
@@ -1108,6 +1136,15 @@ class MainActivity : Activity() {
         super.onBackPressed()
     }
 
+    override fun onResume() {
+        super.onResume()
+        if (!QPerms.allGranted(this)) {
+            startActivity(android.content.Intent(this, PermGateActivity::class.java))
+            finish()
+            return
+        }
+    }
+
     override fun onDestroy() {
         flashHideRunnable?.let { mainHandler.removeCallbacks(it) }
         topStatusHideRunnable?.let { mainHandler.removeCallbacks(it) }
@@ -1118,6 +1155,7 @@ class MainActivity : Activity() {
                 it.destroy()
             }
         }
+        HawkeyeEngine.detachActivity(this)
         super.onDestroy()
     }
 }

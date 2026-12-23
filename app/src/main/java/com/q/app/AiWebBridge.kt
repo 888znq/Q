@@ -135,6 +135,7 @@ class AiWebBridge(
                   'button[aria-label="Send Message"]',
                   'button[aria-label="Send"]',
                   'button[aria-label*="Send" i]',
+                  'button[aria-label*="Submit" i]',
                   'button[mattooltip*="Send" i]',
                   'form button[type="submit"]'
                 ];
@@ -209,6 +210,63 @@ class AiWebBridge(
                 return out;
               }
 
+              function fireClick(el){
+                try { el.scrollIntoView({block:'nearest', inline:'nearest'}); } catch(_) {}
+                try { el.dispatchEvent(new PointerEvent('pointerdown', {bubbles:true, cancelable:true})); } catch(_) {}
+                try { el.dispatchEvent(new MouseEvent('mousedown', {bubbles:true, cancelable:true})); } catch(_) {}
+                try { el.dispatchEvent(new PointerEvent('pointerup', {bubbles:true, cancelable:true})); } catch(_) {}
+                try { el.dispatchEvent(new MouseEvent('mouseup', {bubbles:true, cancelable:true})); } catch(_) {}
+                try { el.click(); } catch(_) {}
+              }
+
+              function writeToEditor(ed, text){
+                try { window.focus(); } catch(_) {}
+                fireClick(ed);
+                try { ed.focus({preventScroll:true}); } catch(_) { try { ed.focus(); } catch(__) {} }
+
+                if(ed.tagName === 'TEXTAREA' || ed.tagName === 'INPUT'){
+                  var proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
+                  if(proto && proto.set) proto.set.call(ed, text);
+                  else ed.value = text;
+                  ed.dispatchEvent(new Event('input', {bubbles:true}));
+                  ed.dispatchEvent(new Event('change', {bubbles:true}));
+                  return;
+                }
+
+                // Primary path for Quill (Gemini) & ProseMirror (ChatGPT/Claude): real selection + execCommand
+                var inserted = false;
+                try {
+                  var sel = window.getSelection();
+                  var range = document.createRange();
+                  range.selectNodeContents(ed);
+                  sel.removeAllRanges();
+                  sel.addRange(range);
+                  document.execCommand('delete', false, null);
+                  inserted = document.execCommand('insertText', false, text);
+                } catch(_) {
+                  inserted = false;
+                }
+
+                var currentTxt = (ed.innerText || ed.textContent || '').trim();
+                if(!inserted || currentTxt.length < Math.min(text.trim().length, 8)){
+                  // Fallback: build paragraph nodes for Quill/ProseMirror & clear ql-blank
+                  try { ed.classList.remove('ql-blank'); } catch(_) {}
+                  while(ed.firstChild) ed.removeChild(ed.firstChild);
+                  var lines = text.split('\n');
+                  for(var i=0;i<lines.length;i++){
+                    var p = document.createElement('p');
+                    if(lines[i].length) p.textContent = lines[i];
+                    else p.appendChild(document.createElement('br'));
+                    ed.appendChild(p);
+                  }
+                  try { ed.dispatchEvent(new InputEvent('beforeinput', {bubbles:true, cancelable:true, data:text, inputType:'insertText'})); } catch(_) {}
+                  try { ed.dispatchEvent(new InputEvent('input', {bubbles:true, data:text, inputType:'insertText'})); } catch(_) {
+                    ed.dispatchEvent(new Event('input', {bubbles:true}));
+                  }
+                  ed.dispatchEvent(new Event('change', {bubbles:true}));
+                }
+              }
+
               var ed = findEditor();
               if(!ed){
                 if(window.QAiBridge) window.QAiBridge.onError('AI input box not found (log in or wait for page load)');
@@ -219,37 +277,44 @@ class AiWebBridge(
               var baseCount = baseNodes.length;
               var baseLastText = baseCount ? (baseNodes[baseCount - 1].innerText || '') : '';
 
-              ed.focus();
-              if(ed.tagName === 'TEXTAREA' || ed.tagName === 'INPUT'){
-                var proto = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, 'value');
-                if(proto && proto.set) proto.set.call(ed, PAYLOAD);
-                else ed.value = PAYLOAD;
-                ed.dispatchEvent(new Event('input', {bubbles:true}));
-                ed.dispatchEvent(new Event('change', {bubbles:true}));
-              } else {
-                try {
-                  ed.textContent = PAYLOAD;
-                  ed.dispatchEvent(new InputEvent('input', {bubbles:true, data:PAYLOAD, inputType:'insertText'}));
-                } catch(eIns){
-                  ed.textContent = PAYLOAD;
-                  ed.dispatchEvent(new Event('input', {bubbles:true}));
-                }
-              }
+              writeToEditor(ed, PAYLOAD);
 
               function clickSendAttempt(tries){
                 var btn = findSendBtn();
                 if(btn){
                   if(window.QAiBridge) window.QAiBridge.onDebug('Clicked Send (' + (btn.getAttribute('aria-label') || btn.tagName) + '), watching ' + MODE + ' (base=' + baseCount + ')');
-                  btn.click();
+                  fireClick(btn);
                   startWatcher();
                   return;
                 }
+                if(tries === 10){
+                  // Nudge editor once midway in case Quill delayed activating Send
+                  try {
+                    ed.focus();
+                    ed.dispatchEvent(new InputEvent('input', {bubbles:true, data:' ', inputType:'insertText'}));
+                  } catch(_) {}
+                }
                 if(tries > 0){
-                  setTimeout(function(){ clickSendAttempt(tries - 1); }, 220);
+                  setTimeout(function(){ clickSendAttempt(tries - 1); }, 50);
                 } else {
-                  if(window.QAiBridge) window.QAiBridge.onDebug('Send btn not found; sent Enter key, watching ' + MODE);
-                  ed.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true}));
-                  startWatcher();
+                  if(window.QAiBridge) window.QAiBridge.onDebug('Send btn not found; trying Enter key');
+                  ed.focus();
+                  ed.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true, cancelable:true}));
+                  ed.dispatchEvent(new KeyboardEvent('keyup', {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true}));
+                  setTimeout(function(){
+                    var rem = (ed.tagName === 'TEXTAREA' || ed.tagName === 'INPUT')
+                      ? (ed.value || '').trim()
+                      : (ed.innerText || ed.textContent || '').trim();
+                    var btn2 = findSendBtn();
+                    if(btn2){
+                      fireClick(btn2);
+                      startWatcher();
+                    } else if(rem.length > 20 && !isGenerating()){
+                      if(window.QAiBridge) window.QAiBridge.onError('Prompt filled but Send button stayed disabled');
+                    } else {
+                      startWatcher();
+                    }
+                  }, 450);
                 }
               }
 
@@ -293,7 +358,7 @@ class AiWebBridge(
 
                   var busy = isGenerating();
                   if(MODE === 'READY'){
-                    if(/\bREADY\b/i.test(txt) && (!busy || stableTicks >= 2)){
+                    if((/\bREADY\s*\(/i.test(txt) && (!busy || stableTicks >= 4)) || (!busy && /\bREADY\b/i.test(txt) && !/weighing|thinking|format/i.test(txt))){
                       done = true;
                       clearInterval(window.__Q_AI_POLL);
                       window.__Q_AI_POLL = null;
@@ -302,11 +367,22 @@ class AiWebBridge(
                     return;
                   }
 
+                  if(MODE === 'INFO'){
+                    var stillThinking = txt.length < 24 || /^(gemini said\s*)?(thinking|searching|analyzing|loading|show thinking)/i.test(txt);
+                    if(!busy && stableTicks >= 10 && elapsed > 2000 && !stillThinking){
+                      done = true;
+                      clearInterval(window.__Q_AI_POLL);
+                      window.__Q_AI_POLL = null;
+                      if(window.QAiBridge) window.QAiBridge.onNonPatch(txt.slice(0, 280));
+                    }
+                    return;
+                  }
+
                   var splitPos = txt.indexOf(TOK_SPLIT);
                   var hasExplicitEndPatch = splitPos >= 0 && END_PATCH_RE.test(txt.slice(splitPos));
-                  var hasSettledPatch = splitPos >= 0 && !busy && stableTicks >= 3;
+                  var hasSettledPatch = splitPos >= 0 && !busy && stableTicks >= 8;
 
-                  if((hasExplicitEndPatch && (!busy || stableTicks >= 2)) || hasSettledPatch){
+                  if(hasExplicitEndPatch || hasSettledPatch){
                     var patchBody = extractBestPatch(latest);
                     if(patchBody && patchBody.indexOf(TOK_SPLIT) >= 0){
                       done = true;
@@ -320,7 +396,7 @@ class AiWebBridge(
 
                   var pStartM = PULL_START_RE.exec(txt);
                   var pEndM = pStartM ? PULL_END_RE.exec(txt.slice(pStartM.index + pStartM[0].length)) : null;
-                  if(pStartM && pEndM && splitPos < 0 && (!busy || stableTicks >= 2)){
+                  if(pStartM && pEndM && splitPos < 0){
                     var pullBody = txt.slice(pStartM.index + pStartM[0].length, pStartM.index + pStartM[0].length + pEndM.index).trim();
                     done = true;
                     clearInterval(window.__Q_AI_POLL);
@@ -329,19 +405,18 @@ class AiWebBridge(
                     return;
                   }
 
-                  // Release cleanly if AI finished replying without emitting a patch or PULL
-                  var looksThinking = txt.length < 36 || /^(gemini said\s*)?(thinking|searching|analyzing|loading|show thinking)/i.test(txt);
-                  if(!busy && stableTicks >= 6 && elapsed > 8000 && !looksThinking){
+                  var looksThinking = txt.length < 36 || /\b(thinking|searching|analyzing|loading|show thinking|finding where|looking for|weighing|checking|inspecting)\b/i.test(txt.slice(0, 220));
+                  if(!busy && stableTicks >= 35 && elapsed > 6000 && !looksThinking){
                     done = true;
                     clearInterval(window.__Q_AI_POLL);
                     window.__Q_AI_POLL = null;
                     if(window.QAiBridge) window.QAiBridge.onDebug('Settled non-patch reply (' + txt.length + 'c): ' + txt.slice(0, 140).replace(/\s+/g, ' '));
                     if(window.QAiBridge) window.QAiBridge.onNonPatch(txt.slice(0, 280));
                   }
-                }, 650);
+                }, 150);
               }
 
-              setTimeout(function(){ clickSendAttempt(6); }, 250);
+              setTimeout(function(){ clickSendAttempt(20); }, 30);
             })();
         """.trimIndent()
 

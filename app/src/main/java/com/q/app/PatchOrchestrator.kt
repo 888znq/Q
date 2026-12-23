@@ -9,6 +9,7 @@ import android.os.Handler
 import android.os.Looper
 import android.util.Log
 import android.view.View
+import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
 import android.widget.Button
 import android.widget.EditText
@@ -129,6 +130,7 @@ object PatchOrchestrator {
         setProgress(0, "#00F5D4", "IDLE · TAP RED \u25B2 ($activeRepo)")
         log("DEV_HUB v4.0 armed (repo=$activeRepo)")
         startHotCacheAutoSync()
+        LocalRepoCache.prewarm(activeRepo) { log(it) }
     }
 
     /** Each AI session has its own WebView, so each one gets its own bridge. */
@@ -201,13 +203,20 @@ object PatchOrchestrator {
             try {
                 val u = DevHubClient.DEV_HUB_URL
                 val repo = activeRepo
-                val serverPack = try {
-                    DevHubClient.fetchPromptInit(repo)
-                        .replace("YOUR_DEV_HUB_EXEC_URL", u)
-                        .replace(Regex("https://script\\.google\\.com/macros/s/[^\\s\"']+/dev"), u)
-                } catch (eFetch: Throwable) {
-                    log("Server prompt fallback: ${eFetch.message}")
-                    ""
+                val cachedPack = LocalRepoCache.getPrewarmedInit(repo)
+                val serverPack = if (!cachedPack.isNullOrBlank()) {
+                    log("Step 1: Using pre-warmed init pack (0ms)")
+                    LocalRepoCache.refreshInitAsync(repo)
+                    cachedPack
+                } else {
+                    try {
+                        DevHubClient.fetchPromptInit(repo)
+                            .replace("YOUR_DEV_HUB_EXEC_URL", u)
+                            .replace(Regex("https://script\\.google\\.com/macros/s/[^\\s\"']+/dev"), u)
+                    } catch (eFetch: Throwable) {
+                        log("Server prompt fallback: ${eFetch.message}")
+                        ""
+                    }
                 }
 
                 val initPrompt = buildString {
@@ -234,7 +243,7 @@ object PatchOrchestrator {
                 mainHandler.post {
                     setProgress(22, "#00F5D4", "INJECTING 1ST PROMPT...")
                     log("Injecting Step 1 init with live URLs (${initPrompt.length} chars) into AI pane")
-                    bridge?.injectAndWatch(initPrompt, "READY")
+                    focusAiPaneAndInject(initPrompt, "READY")
                 }
             } catch (e: Throwable) {
                 mainHandler.post { handleLoopError("DEV_HUB INIT FAILED", e.message ?: "Network error") }
@@ -252,7 +261,40 @@ object PatchOrchestrator {
         updateHotCacheLoop("READY ($activeRepo)", "")
     }
 
-    // ---- STEP 3: CYAN ▲ -> Auto-Grep + Auto-Slice + 3-in-1 Payload Injection ----
+    // ---- FOCUS HANDOFF: Release barPrompt keyboard & give Android View focus to bottomWebView ----
+    private fun focusAiPaneAndInject(text: String, expectMode: String) {
+        val act = activityRef
+        val prompt = barPromptRef
+        val wv = bottomWebViewRef
+        try {
+            if (act != null && prompt != null) {
+                val imm = act.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(prompt.windowToken, 0)
+                prompt.clearFocus()
+            }
+            if (wv != null) {
+                wv.isFocusable = true
+                wv.isFocusableInTouchMode = true
+                wv.requestFocusFromTouch()
+                wv.requestFocus()
+            }
+        } catch (e: Throwable) {
+            Log.w(TAG, "Focus handoff warning: ${e.message}")
+        }
+        mainHandler.postDelayed({
+            bridge?.injectAndWatch(text, expectMode)
+        }, 25L)
+    }
+
+    private fun isTradeAnalysisPrompt(prompt: String): Boolean {
+        val low = prompt.lowercase()
+        val editRe = Regex("""\b(fix|patch|change|edit|add|remove|delete|update|refactor|rename|move|color|colour|theme|button|css|html|layout|zoom|splitter|implement|write code|code)\b|\.(js|html|css|kt|json|gs)\b""")
+        if (editRe.containsMatchIn(low)) return false
+        val tradeRe = Regex("""\b(trade|trades|fetails|details|pnl|p&l|profit|loss|losses|balance|bal|win\s*rate|winrate|drawdown|dd|streak|martingale|mg|ladder|history|today|session|summary|report|status|stats|performance)\b""")
+        return tradeRe.containsMatchIn(low)
+    }
+
+    // ---- STEP 3: CYAN ▲ -> Live Trade Telemetry OR Auto-Grep + Deduplicated Slice + 3-in-1 Injection ----
     private fun runStep3InjectPayload(userPrompt: String) {
         busy.set(true)
         pullHopCount = 0
@@ -261,6 +303,49 @@ object PatchOrchestrator {
         lastCapturedPatchHash = 0
 
         barPromptRef?.setText("")
+        val isTradeQuery = activeRepo.equals("FFTBOT", ignoreCase = true) && isTradeAnalysisPrompt(userPrompt)
+
+        if (isTradeQuery) {
+            setProgress(44, "#00F5D4", "PULLING LIVE RENDER /trade...")
+            flash("LIVE TRADE FETCH", "Fetching Render /trade + DEV_HUB HotCache...", "cyan")
+            log("Step 3 (TRADE QUERY): ${userPrompt.take(100)}")
+            updateHotCacheLoop("STEP 3: Fetching live trade telemetry", "")
+
+            io.execute {
+                try {
+                    val renderBlock = try {
+                        DevHubClient.formatRenderTradeSummary(DevHubClient.fetchRenderTrade())
+                    } catch (e: Throwable) {
+                        "=== LIVE RENDER /trade ERROR: ${e.message} ===\n"
+                    }
+                    val hubBlock = HotCacheStore.buildContextSnapshot(activityRef).trim()
+                        refreshHotCacheOnce(force = false)
+
+                    val tradePayload = buildString {
+                        append("[USER TRADE QUESTION — Live FFTBOT Telemetry]\n")
+                        append(userPrompt).append("\n\n")
+                        append(renderBlock).append("\n")
+                        if (hubBlock.isNotBlank()) {
+                            append("=== DEV_HUB IST ROLLING SNAPSHOT (00:00 IST -> NOW; NOTE: crosses 05:30 IST UTC reset) ===\n")
+                            append(hubBlock).append("\n\n")
+                        }
+                        append("[INSTRUCTION]\n")
+                        append("Answer directly using the LIVE RENDER /trade numbers above as the authoritative source for the current FFTBOT UTC day (05:30 IST onward). Clearly separate any pre-05:30 IST numbers if mentioning the DEV_HUB IST snapshot. Do NOT edit code or emit a patch.")
+                    }
+
+                    mainHandler.post {
+                        setProgress(56, "#00F5D4", "INJECTING TRADE DATA...")
+                        flash("TRADE DATA -> AI", "Injected live Render /trade snapshot", "cyan")
+                        log("Injecting live trade telemetry (${tradePayload.length} chars)")
+                        focusAiPaneAndInject(tradePayload, "INFO")
+                    }
+                } catch (e: Throwable) {
+                    mainHandler.post { handleLoopError("TRADE FETCH FAILED", e.message ?: "Network error") }
+                }
+            }
+            return
+        }
+
         setProgress(42, "#00F5D4", "SLICING $activeRepo CODE...")
         flash("CYAN \u25B2 SLICING", "Auto-slicing $activeRepo via DEV_HUB...", "cyan")
         log("Step 3: User prompt -> ${userPrompt.take(100)}")
@@ -292,7 +377,7 @@ object PatchOrchestrator {
                     setProgress(52, "#00F5D4", "INJECTING 3-IN-1 PAYLOAD...")
                     flash("PAYLOAD -> AI PANE", "Injected prompt + slice + patch rules", "purple")
                     log("Injecting 3-in-1 payload (${fullPayload.length} chars)")
-                    bridge?.injectAndWatch(fullPayload, "PATCH")
+                    focusAiPaneAndInject(fullPayload, "PATCH")
                 }
             } catch (e: Throwable) {
                 mainHandler.post { handleLoopError("SLICE FAILED", e.message ?: "DEV_HUB slice error") }
@@ -302,14 +387,54 @@ object PatchOrchestrator {
 
     private fun handleNonPatchReply(preview: String) {
         busy.set(false)
-        setProgress(30, "#10B981", "AI REPLIED (NO PATCH)")
+        setProgress(30, "#10B981", "AI REPLIED (READY)")
         val clean = preview.replace("\n", " ").trim()
-        flash("AI REPLIED (NO PATCH)", clean.take(78), "amber")
-        log("AI replied without patch: ${clean.take(140)}")
-        updateHotCacheLoop("AI REPLIED (NO PATCH)", clean.take(240))
+        flash("AI REPLIED", clean.take(78), "green")
+        log("AI replied (non-patch): ${clean.take(140)}")
+        updateHotCacheLoop("AI REPLIED", clean.take(240))
+    }
+
+    private fun mergeOverlappingSpecs(rawSpecs: List<String>, maxCount: Int = 2): List<String> {
+        val byFile = LinkedHashMap<String, MutableList<Pair<Int, Int>>>()
+        val specRe = Regex("""^(.+):(\d+)-(\d+)$""")
+        for (s in rawSpecs) {
+            val m = specRe.matchEntire(s.trim()) ?: continue
+            val path = m.groupValues[1].trim()
+            val a = m.groupValues[2].toIntOrNull() ?: continue
+            val b = m.groupValues[3].toIntOrNull() ?: continue
+            val lo = minOf(a, b).coerceAtLeast(1)
+            val hi = maxOf(a, b).coerceAtLeast(lo)
+            byFile.getOrPut(path) { mutableListOf() }.add(lo to hi)
+        }
+        val out = mutableListOf<String>()
+        for ((path, ranges) in byFile) {
+            ranges.sortBy { it.first }
+            var curLo = ranges[0].first
+            var curHi = ranges[0].second
+            for (i in 1 until ranges.size) {
+                val (lo, hi) = ranges[i]
+                if (lo <= curHi + 10) {
+                    curHi = maxOf(curHi, hi)
+                } else {
+                    out.add("$path:$curLo-$curHi")
+                    curLo = lo
+                    curHi = hi
+                }
+            }
+            out.add("$path:$curLo-$curHi")
+            if (out.size >= maxCount) break
+        }
+        return out.take(maxCount)
     }
 
     private fun buildAutoSlice(repo: String, prompt: String): String {
+        val t0 = System.currentTimeMillis()
+        if (LocalRepoCache.isHydrated(repo)) {
+            val localHit = LocalRepoCache.localAutoSlice(repo, prompt).orEmpty()
+            val dt = System.currentTimeMillis() - t0
+            log(if (localHit.isNotEmpty()) "RAM auto-slice hit in ${dt}ms (${localHit.length}c)" else "RAM auto-slice (0 hits, skipped GAS) in ${dt}ms")
+            return localHit
+        }
         val stop = setOf(
             "the", "and", "for", "with", "this", "that", "from", "into", "make", "change", "update",
             "please", "want", "need", "add", "fix", "remove", "button", "color", "text", "show", "hide",
@@ -322,15 +447,14 @@ object PatchOrchestrator {
             .take(3)
             .toList()
 
-        val specs = LinkedHashSet<String>()
+        val rawSpecs = mutableListOf<String>()
         for (kw in keywords) {
             if (kw.contains(".") && !kw.startsWith(".")) {
-                specs.add("$kw:1-120")
+                rawSpecs.add("$kw:1-120")
             }
         }
 
-        // Parallel DEV_HUB grep so Step 3 finishes in ~4-6s instead of ~29s
-        if (specs.size < 2 && keywords.isNotEmpty()) {
+        if (rawSpecs.size < 2 && keywords.isNotEmpty()) {
             val pool = Executors.newFixedThreadPool(keywords.size.coerceAtMost(3))
             try {
                 val futures = keywords.map { kw ->
@@ -356,24 +480,22 @@ object PatchOrchestrator {
                 }
                 for (f in futures) {
                     val list = try { f.get(10, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Throwable) { emptyList() }
-                    for (sp in list) {
-                        if (specs.size < 2) specs.add(sp)
-                    }
+                    rawSpecs.addAll(list)
                 }
             } finally {
                 pool.shutdownNow()
             }
         }
 
-        if (specs.isEmpty()) return ""
+        val merged = mergeOverlappingSpecs(rawSpecs, maxCount = 2)
+        if (merged.isEmpty()) return ""
         return try {
-            DevHubClient.slice(repo, specs.toList(), live = true).take(8500)
+            DevHubClient.slice(repo, merged, live = true).take(8500)
         } catch (e: Throwable) {
             log("Auto-slice fallback (AI can use PULL): ${e.message}")
             ""
         }
     }
-
     private fun handleAiStream(chars: Int) {
         if (!busy.get()) return
         val pct = (54 + (chars / 180).coerceAtMost(18)).coerceIn(54, 72)
@@ -397,10 +519,10 @@ object PatchOrchestrator {
 
         io.execute {
             try {
-                val slices = DevHubClient.slice(activeRepo, specs, live = true)
+                val slices = LocalRepoCache.localSliceSpecs(activeRepo, specs)?.also { log("RAM PULL hit (0 GAS)") } ?: DevHubClient.slice(activeRepo, specs, live = true)
                 val msg = "[DEV_HUB SLICE #$pullHopCount — 888znq/$activeRepo]\n$slices\n\nNow output ONLY the final fenced patch block ending with $TOK_END_PATCH."
                 mainHandler.post {
-                    bridge?.injectAndWatch(msg, "PATCH")
+                    focusAiPaneAndInject(msg, "PATCH")
                 }
             } catch (e: Throwable) {
                 mainHandler.post { handleLoopError("PULL SLICE ERROR", e.message ?: "Slice failed") }
@@ -433,6 +555,82 @@ object PatchOrchestrator {
         updateHotCacheLoop("STEP 5: Reverse-patching ${files.size} file(s)", "")
 
         io.execute {
+            val isFftbot = activeRepo.equals("FFTBOT", ignoreCase = true)
+            val preDeployFut = if (isFftbot) hotCacheIo.submit<Pair<String, Long>> { DevHubClient.fetchRenderIndexEtag() to DevHubClient.fetchRenderBootEpoch() } else null
+            val touchedPublicOnly = files.all { it.path.startsWith("public/") }
+
+            // BARE-METAL FAST PATH: Apply directly on live Render container (<1s for UI, background GitHub sync)
+            if (isFftbot) {
+                val renderPatch = buildDevPatchPayload(files)
+                if (renderPatch.isNotBlank() && touchedPublicOnly) {
+                    val tHot = System.currentTimeMillis()
+                    val hot = try {
+                        DevHubClient.applyRenderDevPatch(renderPatch, autoPush = false)
+                    } catch (e: Throwable) {
+                        JSONObject().put("ok", false).put("error", e.message ?: "net")
+                    }
+                    if (hot.optBoolean("ok", false)) {
+                        val dt = System.currentTimeMillis() - tHot
+                        for (fp in files) LocalRepoCache.applyPatchToRam(activeRepo, fp.path, fp.patchBody)
+                        mainHandler.post {
+                            setProgress(98, "#00F5D4", "HOT-APPLY LIVE (${dt}ms) -> RELOADING")
+                            topWebViewRef?.clearCache(true)
+                            topWebViewRef?.loadUrl(DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis())
+                            busy.set(false)
+                            setProgress(100, "#10B981", "PATCH LOOP COMPLETE (${dt}ms)")
+                            flash("LIVE HOT-APPLY (${dt}ms)", "Top pane reloaded · syncing GitHub in bg", "green")
+                            log("PATCH LOOP COMPLETE (HOT-APPLY ${dt}ms): ${files.map { it.path }}")
+                            updateHotCacheLoop("HOT-APPLY LIVE (${dt}ms)", "")
+                        }
+                        hotCacheIo.execute {
+                            try {
+                                val tPush = System.currentTimeMillis()
+                                val pr = DevHubClient.pushRenderDevPatch()
+                                if (pr.optBoolean("ok", false)) {
+                                    val sha = pr.optString("sha", "").take(7)
+                                    log("BG GitHub push OK via Render in ${System.currentTimeMillis() - tPush}ms ($sha)")
+                                } else {
+                                    log("BG Render push skipped (${pr.optString("error").take(60)}) -> syncing via DEV_HUB")
+                                    for (fp in files) {
+                                        val cr = DevHubClient.applyCodePatch(activeRepo, fp.path, fp.patchBody, "Q APK bg-sync: ${fp.path}")
+                                        val sha = cr.optJSONObject("execution")?.optJSONObject("verified_diff")?.optString("commit_sha", "")?.take(7) ?: ""
+                                        log("BG DEV_HUB sync ${fp.path} ok=${cr.optBoolean("ok")} ($sha)")
+                                    }
+                                }
+                            } catch (e: Throwable) {
+                                log("BG GitHub sync warning: ${e.message}")
+                            }
+                        }
+                        return@execute
+                    } else {
+                        log("Render hot-apply skipped (${hot.optString("error").take(90)}) -> fallback DEV_HUB")
+                    }
+                } else if (renderPatch.isNotBlank()) {
+                    val tSrv = System.currentTimeMillis()
+                    val srv = try {
+                        DevHubClient.applyRenderDevPatch(renderPatch, autoPush = true)
+                    } catch (e: Throwable) {
+                        JSONObject().put("ok", false).put("error", e.message ?: "net")
+                    }
+                    if (srv.optBoolean("ok", false) && srv.optString("stage") == "pushed") {
+                        val dt = System.currentTimeMillis() - tSrv
+                        val sha = srv.optString("sha").ifBlank { srv.optJSONObject("push")?.optString("sha").orEmpty() }
+                        for (fp in files) LocalRepoCache.applyPatchToRam(activeRepo, fp.path, fp.patchBody)
+                        log("Direct Render commit+push OK in ${dt}ms (${sha.take(7)})")
+                        mainHandler.post {
+                            setProgress(84, "#10B981", "PUSHED ${sha.take(7)} (${dt}ms)")
+                            flash("PUSHED VIA RENDER", "$activeRepo @ ${sha.take(7)} (${dt}ms)", "green")
+                        }
+                        val (beforeEtag, beforeBoot) = try {
+                            preDeployFut?.get(3, java.util.concurrent.TimeUnit.SECONDS) ?: ("" to 0L)
+                        } catch (_: Throwable) { "" to 0L }
+                        pollRenderDeployDirect(sha, beforeEtag, beforeBoot, false)
+                        return@execute
+                    } else {
+                        log("Direct Render push skipped (${srv.optString("stage")}/${srv.optString("error").take(70)}) -> fallback DEV_HUB")
+                    }
+                }
+            }
             val batch = mutableListOf<CommittedFile>()
             var lastSha = ""
 
@@ -466,6 +664,7 @@ object PatchOrchestrator {
                 val prevSha = diff?.optString("prev_blob_sha", "") ?: ""
                 lastSha = commitSha
                 batch.add(CommittedFile(activeRepo, fp.path, prevSha, commitSha))
+                LocalRepoCache.applyPatchToRam(activeRepo, fp.path, fp.patchBody)
                 log("Committed ${fp.path} (${commitSha.take(7)}) [${idx + 1}/${files.size}]")
             }
 
@@ -480,8 +679,8 @@ object PatchOrchestrator {
                 updateHotCacheLoop("COMMITTED $activeRepo @ ${lastSha.take(7)}", "")
             }
 
-            if (activeRepo.equals("FFTBOT", ignoreCase = true)) {
-                pollRenderDeployAndReload(lastSha)
+            if (isFftbot) {
+                val (beforeEtag, beforeBoot) = try { preDeployFut?.get(3, java.util.concurrent.TimeUnit.SECONDS) ?: ("" to 0L) } catch (_: Throwable) { "" to 0L }; pollRenderDeployDirect(lastSha, beforeEtag, beforeBoot, touchedPublicOnly)
             } else {
                 mainHandler.post {
                     busy.set(false)
@@ -525,9 +724,58 @@ object PatchOrchestrator {
                 append("Fix the patch format (include ==== FILE: relative/path ====, unique OLD, $TOK_SPLIT, NEW) and resend ending with $TOK_END_PATCH.")
             }
         }
-        bridge?.injectAndWatch(repairPrompt, "PATCH")
+        focusAiPaneAndInject(repairPrompt, "PATCH")
     }
 
+    private fun pollRenderDeployDirect(
+        committedSha: String,
+        beforeEtag: String,
+        beforeBoot: Long,
+        publicOnly: Boolean
+    ) {
+        val shortSha = committedSha.take(7)
+        mainHandler.post {
+            setProgress(88, "#F59E0B", "WATCHING RENDER ($shortSha)...")
+            flash("RENDER DEPLOYING", "Direct ETag/Boot watch for $shortSha...", "amber")
+        }
+
+        for (attempt in 1..45) {
+            try { Thread.sleep(2000L) } catch (_: InterruptedException) { break }
+            val curEtag = if (publicOnly) DevHubClient.fetchRenderIndexEtag(beforeEtag) else ""
+            val curBoot = DevHubClient.fetchRenderBootEpoch()
+            val etagChanged = beforeEtag.isNotBlank() && curEtag.isNotBlank() && curEtag != beforeEtag
+            val bootChanged = beforeBoot > 0L && curBoot > 0L && curBoot != beforeBoot
+
+            if (attempt == 1 || attempt % 3 == 0 || etagChanged || bootChanged) {
+                log("Direct Render #$attempt: etagChg=$etagChanged bootChg=$bootChanged target=$shortSha")
+            }
+
+            if (etagChanged || bootChanged) {
+                mainHandler.post {
+                    setProgress(97, "#00F5D4", "LIVE -> RELOADING FFTBOT...")
+                    flash("DEPLOY LIVE · RELOADING", "Detected live switchover ($shortSha)", "cyan")
+                    topWebViewRef?.clearCache(true)
+                    topWebViewRef?.loadUrl(DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis())
+                    busy.set(false)
+                    setProgress(100, "#10B981", "PATCH LOOP COMPLETE ($shortSha)")
+                    updateHotCacheLoop("DEPLOYED & VERIFIED ($shortSha)", "")
+                }
+                refreshHotCacheOnce(force = true)
+                return
+            }
+
+            val pct = (88 + (attempt / 5).coerceAtMost(7)).coerceAtMost(95)
+            mainHandler.post { setProgress(pct, "#F59E0B", "RENDER DEPLOYING (${attempt * 2}s)...") }
+        }
+
+        mainHandler.post {
+            busy.set(false)
+            setProgress(95, "#F59E0B", "RELOADING FFTBOT")
+            topWebViewRef?.clearCache(true)
+            topWebViewRef?.loadUrl(DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis())
+            flash("RELOADED FFTBOT", "Refreshed top pane after poll window", "amber")
+        }
+    }
     private fun pollRenderDeployAndReload(committedSha: String) {
         val shortSha = committedSha.take(7)
         val startedMs = System.currentTimeMillis()
@@ -614,6 +862,20 @@ object PatchOrchestrator {
             topWebViewRef?.loadUrl(DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis())
             flash("RELOADED FFTBOT", "Deploy poll timed out; refreshed top pane", "amber")
         }
+    }
+    private fun buildDevPatchPayload(files: List<FilePatch>): String {
+        val sb = StringBuilder()
+        for (fp in files) {
+            val blocks = fp.patchBody.split(TOK_BLOCK)
+            for (blk in blocks) {
+                val clean = blk.trim()
+                if (clean.contains(TOK_SPLIT)) {
+                    sb.append("==== FILE: ").append(fp.path).append(" ====\n")
+                    sb.append(clean).append("\n")
+                }
+            }
+        }
+        return sb.toString().trim()
     }
     private fun splitMultiFilePatch(raw: String): List<FilePatch> {
         var clean = raw.replace("\r\n", "\n").replace("\r", "\n").trim()
@@ -789,6 +1051,7 @@ object PatchOrchestrator {
                         sessionReady = false
                         syncPayloadVisual()
                         setProgress(0, "#00F5D4", "REPO: $activeRepo · TAP RED \u25B2")
+                        LocalRepoCache.prewarm(activeRepo) { log(it) }
                         flash("REPO -> $activeRepo", "Tap Red \u25B2 to init $activeRepo", "cyan")
                     }
                     2 -> {

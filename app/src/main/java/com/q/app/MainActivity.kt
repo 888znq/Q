@@ -1,4 +1,4 @@
-package com.q.app
+﻿package com.q.app
 
 import android.Manifest
 import android.annotation.SuppressLint
@@ -342,7 +342,7 @@ class MainActivity : Activity() {
         workspace.addView(bottomPane)
         appCol.addView(workspace)
 
-        // ---- 2. Bottom Control Bar: [Prompt Box] [Pencil/Mic] [Red/Cyan ▲] [Leaf] ----
+        // ---- 2. Bottom Control Bar: [Prompt Box] [Pencil/Mic] [Red/Cyan â–²] [Leaf] ----
         val bottomBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -472,6 +472,37 @@ class MainActivity : Activity() {
         setContentView(root)
         syncMicBtn()
         syncPayloadBtn()
+
+        val autoTestRx = object : android.content.BroadcastReceiver() {
+            override fun onReceive(ctx: android.content.Context?, intent: android.content.Intent?) {
+                val cmd = intent?.getStringExtra("cmd").orEmpty()
+                runOnUiThread {
+                    when (cmd) {
+                        "init" -> btnPayload.performClick()
+                        "prompt" -> {
+                            val txt = intent?.getStringExtra("text").orEmpty().trim()
+                            if (txt.isNotEmpty()) {
+                                barPrompt.setText(txt)
+                                barPrompt.setSelection(txt.length)
+                                btnPayload.performClick()
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        val autoTestFilter = android.content.IntentFilter("com.q.app.AUTO_TEST")
+        if (android.os.Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(autoTestRx, autoTestFilter, android.content.Context.RECEIVER_EXPORTED)
+        } else {
+            registerReceiver(autoTestRx, autoTestFilter)
+        }
+        root.addOnAttachStateChangeListener(object : android.view.View.OnAttachStateChangeListener {
+            override fun onViewAttachedToWindow(v: android.view.View) {}
+            override fun onViewDetachedFromWindow(v: android.view.View) {
+                try { unregisterReceiver(autoTestRx) } catch (_: Exception) {}
+            }
+        })
 
         // Load real endpoints into Top and Bottom WebViews
         showTopStatus("LOADING ${shortHost(savedTopUrl)}...", isError = false, autoHideMs = 0L)
@@ -850,6 +881,7 @@ class MainActivity : Activity() {
             .apply()
         sessionReady = false
         syncPayloadBtn()
+        PatchOrchestrator.onAiProviderSwitched()
         bottomWebView.loadUrl(target)
         flash("AI PANE LOADING", target, "purple")
     }

@@ -1,4 +1,4 @@
-package com.q.app
+﻿package com.q.app
 
 import android.net.Uri
 import android.util.Log
@@ -7,13 +7,18 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONObject
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.TimeUnit
+import kotlin.math.abs
 
 object DevHubClient {
     private const val TAG = "DevHubClient"
 
     const val DEV_HUB_URL =
-        "https://script.google.com/macros/s/AKfycbzyjlroJ7ICi2AzjfHvnonjFGn5VTaOqkzR2eh8yuvkFEk8_7HYVFfxJGLyAs4HwF3v/exec"
+        "https://script.google.com/macros/s/AKfycbxnYLw-OoRaamVcb-ACFXOQ3ul3UdyJszbzHTEfiB-hY2sFHqLKLciT8dxTToP38lBK4w/exec"
     const val FFTBOT_RENDER_URL = "https://fftbot-8edi.onrender.com/"
 
     private val http = OkHttpClient.Builder()
@@ -56,6 +61,190 @@ object DevHubClient {
             } catch (e: Throwable) {
                 Log.e(TAG, "Non-JSON response: ${raw.take(200)}")
                 JSONObject().put("ok", false).put("error", "Non-JSON DEV_HUB response: ${raw.take(120)}")
+            }
+        }
+    }
+
+    fun fetchRawUrl(url: String): String? {
+        return try {
+            val req = Request.Builder().url(url).get().build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return null
+                resp.body?.string()
+            }
+        } catch (_: Throwable) {
+            null
+        }
+    }
+
+    fun fetchRenderIndexEtag(ifNoneMatch: String = ""): String {
+        return try {
+            val rb = Request.Builder().url(FFTBOT_RENDER_URL)
+            if (ifNoneMatch.isNotBlank()) rb.header("If-None-Match", ifNoneMatch)
+            http.newCall(rb.get().build()).execute().use { resp ->
+                val etag = resp.header("ETag").orEmpty()
+                if (etag.isNotBlank()) etag else ifNoneMatch
+            }
+        } catch (_: Throwable) {
+            ifNoneMatch
+        }
+    }
+
+    fun fetchRenderBootEpoch(): Long {
+        return try {
+            val url = FFTBOT_RENDER_URL.trimEnd('/') + "/status"
+            val req = Request.Builder().url(url).get().build()
+            http.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return 0L
+                val raw = resp.body?.string().orEmpty()
+                JSONObject(raw).optLong("lastRestartEpoch", 0L)
+            }
+        } catch (_: Throwable) {
+            0L
+        }
+    }
+    fun applyRenderDevPatch(patch: String, autoPush: Boolean): JSONObject {
+        val url = FFTBOT_RENDER_URL.trimEnd('/') + "/dev/api/apply"
+        val bodyObj = JSONObject()
+            .put("patch", patch)
+            .put("opts", JSONObject().put("autoPush", autoPush))
+        val media = "application/json; charset=utf-8".toMediaType()
+        val req = Request.Builder().url(url).post(bodyObj.toString().toRequestBody(media)).build()
+        http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                return JSONObject().put("ok", false).put("http", resp.code).put("error", "HTTP ${resp.code}: ${raw.take(160)}")
+            }
+            return try { JSONObject(raw) } catch (_: Throwable) {
+                JSONObject().put("ok", false).put("error", "Non-JSON apply reply: ${raw.take(120)}")
+            }
+        }
+    }
+
+    fun pushRenderDevPatch(): JSONObject {
+        val url = FFTBOT_RENDER_URL.trimEnd('/') + "/dev/api/push"
+        val media = "application/json; charset=utf-8".toMediaType()
+        val req = Request.Builder().url(url).post("{}".toRequestBody(media)).build()
+        http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                return JSONObject().put("ok", false).put("http", resp.code).put("error", "HTTP ${resp.code}: ${raw.take(160)}")
+            }
+            return try { JSONObject(raw) } catch (_: Throwable) {
+                JSONObject().put("ok", false).put("error", "Non-JSON push reply: ${raw.take(120)}")
+            }
+        }
+    }
+    fun fetchRenderTrade(): JSONObject {
+        val url = FFTBOT_RENDER_URL.trimEnd('/') + "/trade"
+        val req = Request.Builder().url(url).get().build()
+        http.newCall(req).execute().use { resp ->
+            val raw = resp.body?.string().orEmpty()
+            if (!resp.isSuccessful) {
+                throw IllegalStateException("Render /trade HTTP ${resp.code}: ${raw.take(160)}")
+            }
+            return JSONObject(raw)
+        }
+    }
+
+    fun formatRenderTradeSummary(j: JSONObject): String {
+        val istFmt = SimpleDateFormat("HH:mm:ss", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("Asia/Kolkata")
+        }
+        val istFullFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss 'IST'", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone("Asia/Kolkata")
+        }
+
+        val bal = j.optDouble("bal", Double.NaN)
+        val stake = j.optDouble("stake", 0.35)
+        val autoOn = j.optBoolean("auto", false)
+        val mg = j.optJSONObject("mg")
+        val mgSteps = mg?.optInt("mgSteps", 0) ?: 0
+        val mgWait = mg?.optInt("mgWait", 0) ?: 0
+        val mgMult = mg?.optDouble("mgMult", 2.3) ?: 2.3
+        val mgPair = mg?.optString("pair", "") ?: ""
+        val ladderArr = mg?.optJSONArray("ladder")
+        val ladder = mutableListOf<Double>()
+        if (ladderArr != null) {
+            for (i in 0 until ladderArr.length()) ladder.add(ladderArr.optDouble(i, 0.0))
+        }
+
+        fun mgLabelForStake(amt: Double): String {
+            val idx = ladder.indexOfFirst { abs(it - amt) < 0.02 }
+            return if (idx >= 0) "MG:$idx (Step ${mgWait + idx + 1})" else "MG:?"
+        }
+
+        val sess = j.optJSONObject("sessions")
+        val day0Sec = sess?.optLong("day0", 0L) ?: 0L
+        val dayStartIst = if (day0Sec > 0L) istFullFmt.format(Date(day0Sec * 1000L)) else "05:30 IST (00:00 UTC)"
+        val wins = sess?.optInt("wins", 0) ?: 0
+        val losses = sess?.optInt("losses", 0) ?: 0
+        val count = sess?.optInt("count", wins + losses) ?: (wins + losses)
+        val totalPnl = sess?.optDouble("total", 0.0) ?: 0.0
+        val wr = if (count > 0) (wins * 100.0 / count) else 0.0
+
+        val trades = j.optJSONArray("trades")
+        val byPair = linkedMapOf<String, Triple<Int, Int, Double>>()
+        val recentLines = mutableListOf<String>()
+
+        if (trades != null) {
+            for (i in 0 until trades.length()) {
+                val tr = trades.optJSONObject(i) ?: continue
+                val sym = tr.optString("sym", "-")
+                val status = tr.optString("status", "")
+                val profit = tr.optDouble("profit", 0.0)
+                val amt = tr.optDouble("amt", 0.0)
+                val type = tr.optString("type", "")
+                val tMs = tr.optLong("t", 0L)
+
+                if (status == "WON" || status == "LOST") {
+                    val prev = byPair[sym] ?: Triple(0, 0, 0.0)
+                    byPair[sym] = Triple(
+                        prev.first + if (status == "WON") 1 else 0,
+                        prev.second + if (status == "LOST") 1 else 0,
+                        prev.third + profit
+                    )
+                }
+
+                if (recentLines.size < 15) {
+                    val ts = if (tMs > 0L) istFmt.format(Date(tMs)) else "--:--:--"
+                    val pStr = if (profit >= 0) String.format(Locale.US, "+$%.2f", profit) else String.format(Locale.US, "-$%.2f", abs(profit))
+                    recentLines.add(
+                        String.format(
+                            Locale.US,
+                            "  %s %s %s $%.2f -> %s [%s, %s]",
+                            ts, sym, type, amt, pStr, status, mgLabelForStake(amt)
+                        )
+                    )
+                }
+            }
+        }
+
+        val pnlStr = if (totalPnl >= 0) String.format(Locale.US, "+$%.2f", totalPnl) else String.format(Locale.US, "-$%.2f", abs(totalPnl))
+        val balStr = if (bal.isNaN()) "N/A" else String.format(Locale.US, "$%.2f", bal)
+        val pairSummary = byPair.entries.joinToString(" | ") { (k, v) ->
+            val ps = if (v.third >= 0) String.format(Locale.US, "+$%.2f", v.third) else String.format(Locale.US, "-$%.2f", abs(v.third))
+            "$k(${v.first}W/${v.second}L $ps)"
+        }
+
+        return buildString {
+            append("=== LIVE RENDER /trade (AUTHORITATIVE UTC DAY: ").append(dayStartIst).append(" -> ").append(istFullFmt.format(Date())).append(") ===\n")
+            append("Status: ").append(if (autoOn) "AUTO ON" else "AUTO OFF")
+            append(" | Balance: ").append(balStr)
+            append(" | UTC-Day Net PnL: ").append(pnlStr)
+            append(" | Trades: ").append(count).append(" (W:").append(wins).append(" / L:").append(losses)
+            append(", WR:").append(String.format(Locale.US, "%.2f%%", wr)).append(")\n")
+            append("Active Pair: ").append(mgPair.ifBlank { "-" })
+            append(" | Stake: $").append(String.format(Locale.US, "%.2f", stake))
+            append(" | MG: ").append(mgMult).append("x, wait=").append(mgWait).append(", maxSteps=").append(mgSteps)
+            if (ladder.isNotEmpty()) append(" | Ladder: ").append(ladder.joinToString(", "))
+            append("\n")
+            if (pairSummary.isNotBlank()) append("By Pair (UTC Day): ").append(pairSummary).append("\n")
+            if (recentLines.isNotEmpty()) {
+                append("Latest Trades (newest first):\n")
+                recentLines.forEach { append(it).append("\n") }
+            } else {
+                append("Latest Trades: (none yet in current UTC day)\n")
             }
         }
     }

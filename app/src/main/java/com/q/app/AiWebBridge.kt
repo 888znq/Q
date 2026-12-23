@@ -205,13 +205,35 @@ class AiWebBridge(
                 return parts.join('\n').trim();
               }
 
+              function stripUiText(txt){
+                return String(txt || '')
+                  .replace(/\b(thumb_up|thumb_down|refresh|content_copy|more_horiz|more_vert|share|volume_up|edit|redo|check|close|stop|send|mic|add|expand_more|expand_less|keyboard_arrow_down|keyboard_arrow_up|open_in_new|code|tune|auto_awesome)\b/gi, ' ')
+                  .replace(/Gemini is AI and can make mistakes\.?/gi, ' ')
+                  .replace(/[ \t]+/g, ' ')
+                  .replace(/\n{3,}/g, '\n\n')
+                  .trim();
+              }
+
               function isUserPromptNode(el, txt){
                 if(!el) return true;
                 try {
                   if(el.closest && el.closest('user-query, .user-query, .user-query-container, [data-test-id*="user"], [data-message-author-role="user"], .query-content, form, [contenteditable="true"]')) return true;
                 } catch(_) {}
-                if(txt && (txt.indexOf('SESSION INIT - Repo:') >= 0 || txt.indexOf('=== PATCH CONTRACT') >= 0 || txt.indexOf('Reply ONLY with:') >= 0)) return true;
+                if(txt && (
+                  txt.indexOf('SESSION INIT - Repo:') >= 0 ||
+                  txt.indexOf('=== LIVE RENDER /trade') >= 0 ||
+                  txt.indexOf('=== PATCH CONTRACT') >= 0 ||
+                  txt.indexOf('==== SLICE:') >= 0 ||
+                  txt.indexOf('Reply ONLY with:') >= 0
+                )) return true;
                 return false;
+              }
+
+              function hasUserChild(el){
+                if(!el || !el.querySelector) return false;
+                try {
+                  return !!el.querySelector('user-query, .user-query, .user-query-container, [data-message-author-role="user"], [contenteditable="true"], textarea');
+                } catch(_) { return false; }
               }
 
               function getAssistantNodes(){
@@ -241,22 +263,42 @@ class AiWebBridge(
                   if(!list.length) continue;
                   var valid = [];
                   for(var k=0;k<list.length;k++){
-                    var txt = deepText(list[k]);
-                    if(txt && !isUserPromptNode(list[k], txt)) valid.push(list[k]);
+                    var clean = stripUiText(deepText(list[k]));
+                    if(clean.length >= 2 && !isUserPromptNode(list[k], clean)) valid.push(list[k]);
                   }
                   if(valid.length) return valid;
                 }
-                // Toolbar fallback: locate assistant response container above Thumbs-Up / Redo actions
+                // Toolbar fallback: climb past icon-only action bar to the actual assistant response node
                 var actBtns = deepQueryAll('button[aria-label*="Good response" i], button[aria-label*="Thumbs up" i], button[aria-label*="Helpful" i], button[aria-label*="Redo" i], button[aria-label*="Regenerate" i]', document);
                 var fb = [];
                 for(var b=0;b<actBtns.length;b++){
-                  var p = actBtns[b].parentElement;
-                  for(var depth=0; p && depth<7; depth++, p=p.parentElement){
-                    var pt = deepText(p);
-                    if(pt.length >= 4 && !isUserPromptNode(p, pt) && !p.querySelector('user-query, [contenteditable="true"]')){
+                  var branch = actBtns[b];
+                  var p = branch.parentElement || (branch.getRootNode && branch.getRootNode().host);
+                  for(var depth=0; p && depth<12; depth++){
+                    if(p === document.body || p === document.documentElement || p.tagName === 'MAIN') break;
+                    var rawPt = deepText(p);
+                    var cleanPt = stripUiText(rawPt);
+                    var enclosesUser = hasUserChild(p) || isUserPromptNode(p, rawPt);
+                    if(enclosesUser){
+                      // Ancestor holds both user + model turn: pick the non-empty model sibling just before the toolbar branch
+                      var sib = branch.previousElementSibling;
+                      while(sib){
+                        var sRaw = deepText(sib);
+                        var sClean = stripUiText(sRaw);
+                        if(sClean.length >= 2 && !hasUserChild(sib) && !isUserPromptNode(sib, sRaw)){
+                          if(fb.indexOf(sib) < 0) fb.push(sib);
+                          break;
+                        }
+                        sib = sib.previousElementSibling;
+                      }
+                      break;
+                    }
+                    if(cleanPt.length >= 3){
                       if(fb.indexOf(p) < 0) fb.push(p);
                       break;
                     }
+                    branch = p;
+                    p = p.parentElement || (p.getRootNode && p.getRootNode().host);
                   }
                 }
                 return fb;
@@ -437,7 +479,7 @@ class AiWebBridge(
                     return;
                   }
                   var latest = nodes[nodes.length - 1];
-                  var txt = deepText(latest);
+                  var txt = stripUiText(deepText(latest));
                   if(!txt) return;
                   if(nodes.length <= baseCount && txt === baseLastText) return;
 

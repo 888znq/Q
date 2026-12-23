@@ -1,0 +1,97 @@
+name: Unpack zip
+
+# Upload a .zip to the root of the repo (main branch). This unpacks it over the project,
+# deletes the zip, commits the result and starts "Build APK".
+# Files under .github/ inside the zip are skipped: GitHub does not let a workflow change workflow files.
+
+on:
+  push:
+    branches: [main]
+    paths: ['*.zip']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  actions: write
+
+concurrency:
+  group: unpack-zip
+  cancel-in-progress: false
+
+jobs:
+  unpack:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Find the uploaded zip
+        id: find
+        run: |
+          before="${{ github.event.before }}"
+          if [ -n "$before" ] && [ "$before" != "0000000000000000000000000000000000000000" ] && git cat-file -e "$before" 2>/dev/null; then
+            zips=$(git diff --name-only --diff-filter=AM "$before" "$GITHUB_SHA" -- '*.zip' | grep -v / || true)
+          else
+            zips=$(git ls-files '*.zip' | grep -v / || true)
+          fi
+          printf '%s\n' "$zips" | sed '/^$/d' | sort > /tmp/zips.txt
+          if [ -s /tmp/zips.txt ]; then
+            echo "found=true" >> "$GITHUB_OUTPUT"; echo "Zips to unpack:"; cat /tmp/zips.txt
+          else
+            echo "found=false" >> "$GITHUB_OUTPUT"; echo "No new zip in the repo root."
+          fi
+
+      - name: Unpack over the project
+        if: steps.find.outputs.found == 'true'
+        run: |
+          while IFS= read -r z; do
+            echo "== $z"
+            python3 - "$z" <<'PY'
+          import os, sys, zipfile
+          zp = sys.argv[1]
+          z = zipfile.ZipFile(zp)
+          items = [(i, i.filename.replace('\\', '/').lstrip('/')) for i in z.infolist() if not i.is_dir()]
+          items = [(i, n) for i, n in items if n and '__MACOSX/' not in n and not n.endswith('.DS_Store')]
+          tops = {n.split('/')[0] for _, n in items}
+          if len(tops) == 1 and all('/' in n for _, n in items) and next(iter(tops)) not in {'app', 'gradle', '.github'}:
+              items = [(i, n.split('/', 1)[1]) for i, n in items]      # drop the single top folder
+          root = os.path.realpath('.')
+          done = skipped = 0
+          for i, n in items:
+              parts = n.split('/')
+              if '..' in parts or parts[0] in ('.git', '.github'):
+                  skipped += 1; continue
+              dest = os.path.realpath(os.path.join(root, n))
+              if not dest.startswith(root + os.sep):
+                  skipped += 1; continue
+              os.makedirs(os.path.dirname(dest), exist_ok=True)
+              with open(dest, 'wb') as f:
+                  f.write(z.read(i))
+              done += 1
+          print(f'{zp}: wrote {done} files, skipped {skipped} (.github, .git, unsafe paths)')
+          PY
+            rm -f -- "$z"
+          done < /tmp/zips.txt
+
+      - name: Commit the result
+        id: commit
+        if: steps.find.outputs.found == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"; echo "Nothing changed."; exit 0
+          fi
+          git commit -m "Unpack $(tr '\n' ' ' < /tmp/zips.txt)"
+          git push
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      # A push made with the built-in token does not start other workflows, so start the build directly.
+      - name: Start Build APK
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run build.yml --ref "$GITHUB_REF_NAME"

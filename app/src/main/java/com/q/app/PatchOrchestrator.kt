@@ -179,7 +179,8 @@ object PatchOrchestrator {
         currentPhase = PipelinePhase.IDLE
         syncPayloadVisual()
         setProgress(0, "#00F5D4", "IDLE · TAP RED \u25B2 ($activeRepo)", showBar = false)
-        log("DEV_HUB v4.1 armed (repo=$activeRepo, TwoPhaseWatcher+SHA256)")
+                log("DEV_HUB v4.1 armed (repo=$activeRepo, TwoPhaseWatcher+SHA256)")
+        SelfUpdater.retryPending(activity.applicationContext, { isBusy() }, { m, e -> reportUpdate(m, e) })
         startHotCacheAutoSync()
         LocalRepoCache.prewarm(activeRepo) { log(it) }
     }
@@ -989,8 +990,25 @@ object PatchOrchestrator {
                     busy.set(false)
                     currentPhase = PipelinePhase.SUCCESS
                     setProgress(100, "#10B981", "Success · $activeRepo committed (${lastSha.take(7)})", showBar = true, autoHideMs = 5000L)
-                    flash("Q PATCH COMPLETE", "Pushed ${lastSha.take(7)} to 888znq/Q", "green")
+                                        flash("Q PATCH COMPLETE", "Pushed ${lastSha.take(7)} to 888znq/Q", "green")
+                    if (activeRepo.equals("Q", ignoreCase = true)) {
+                        val sha = batch.lastOrNull { !SelfUpdater.isBuildIgnored(it.path) }?.commitSha
+                        val app = activityRef?.applicationContext
+                        if (sha != null && app != null) {
+                            SelfUpdater.start(app, sha, { isBusy() }, { m, e -> reportUpdate(m, e) })
+                        }
+                    }
                 }
+            }
+        }
+    }
+
+        private fun reportUpdate(text: String, isError: Boolean) {
+        mainHandler.post {
+            log(text)
+            if (isError) flash("UPDATE FAILED", text.take(80), "red")
+            if (!busy.get()) {
+                setProgress(if (isError) 100 else 96, if (isError) "#EF4444" else "#A855F7", text, showBar = true)
             }
         }
     }

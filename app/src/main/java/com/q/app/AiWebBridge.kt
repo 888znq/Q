@@ -12,13 +12,17 @@ class AiWebBridge(
     private val webView: WebView,
     private val onReadyDetected: (replyText: String) -> Unit,
     private val onPullDetected: (specs: List<String>) -> Unit,
-    private val onPatchDetected: (rawPatch: String) -> Unit,
+    private val onPatchDetected: (rawPatch: String, turnKey: String) -> Unit,
     private val onNonPatchReply: (replyPreview: String) -> Unit,
     private val onStreamProgress: (charCount: Int) -> Unit,
-    private val onBridgeError: (reason: String) -> Unit
+    private val onBridgeError: (code: String, reason: String) -> Unit,
+    private val onSlowWarning: (idleSec: Int, totalSec: Int, generating: Boolean) -> Unit = { _, _, _ -> },
+    private val onHeartbeat: (kind: String, charCount: Int, generating: Boolean, elapsedMs: Long) -> Unit = { _, _, _, _ -> },
+    private val onLatePatchDetected: (rawPatch: String, turnKey: String) -> Unit = { _, _ -> }
 ) {
     companion object {
         private const val TAG = "AiWebBridge"
+        private const val WATCH_TAG = "QPatchWatcher"
         private const val JS_IFACE = "QAiBridge"
     }
 
@@ -29,13 +33,13 @@ class AiWebBridge(
         webView.addJavascriptInterface(this, JS_IFACE)
     }
 
-    fun stopWatching() {
-        mainHandler.post {
-            webView.evaluateJavascript(
-                "try{if(window.__Q_AI_POLL){clearInterval(window.__Q_AI_POLL);window.__Q_AI_POLL=null;}}catch(e){}",
-                null
-            )
+    fun stopWatching(keepPassive: Boolean = false) {
+        val js = if (keepPassive) {
+            "try{if(window.__Q_AI_POLL){clearInterval(window.__Q_AI_POLL);window.__Q_AI_POLL=null;}}catch(e){}"
+        } else {
+            "try{if(window.__Q_AI_POLL){clearInterval(window.__Q_AI_POLL);window.__Q_AI_POLL=null;}if(window.__Q_AI_PASSIVE){clearInterval(window.__Q_AI_PASSIVE);window.__Q_AI_PASSIVE=null;}}catch(e){}"
         }
+        mainHandler.post { webView.evaluateJavascript(js, null) }
     }
 
     fun captureLatestFromPage() {
@@ -43,28 +47,77 @@ class AiWebBridge(
             (function(){
               var TOK_SPLIT = '===' + 'SPLIT' + '===';
               var TOK_END_PATCH = '===' + 'END_PATCH' + '===';
+              function deepQueryAll(sel, root){
+                var out = [];
+                var stack = [root || document];
+                while(stack.length){
+                  var cur = stack.pop();
+                  if(!cur) continue;
+                  try {
+                    var hit = cur.querySelectorAll(sel);
+                    for(var i=0;i<hit.length;i++) out.push(hit[i]);
+                  } catch(_) {}
+                  try {
+                    var all = cur.querySelectorAll('*');
+                    for(var j=0;j<all.length;j++){
+                      if(all[j].shadowRoot) stack.push(all[j].shadowRoot);
+                    }
+                  } catch(_) {}
+                }
+                return out;
+              }
+              function deepText(el){
+                if(!el) return '';
+                var hasShadow = !!el.shadowRoot;
+                if(!hasShadow){
+                  try {
+                    var all = el.querySelectorAll('*');
+                    for(var s=0;s<all.length;s++){
+                      if(all[s].shadowRoot){ hasShadow = true; break; }
+                    }
+                  } catch(_) {}
+                }
+                if(!hasShadow) return (el.innerText || el.textContent || '').trim();
+                var parts = [];
+                (function walk(node){
+                  if(!node) return;
+                  if(node.nodeType === 3){
+                    var v = (node.nodeValue || '').trim();
+                    if(v) parts.push(v);
+                    return;
+                  }
+                  if(node.nodeType === 1){
+                    var tag = node.tagName;
+                    if(tag === 'SCRIPT' || tag === 'STYLE' || tag === 'SVG' || tag === 'NOSCRIPT') return;
+                    if(node.shadowRoot) walk(node.shadowRoot);
+                  }
+                  var ch = node.childNodes || [];
+                  for(var i=0;i<ch.length;i++) walk(ch[i]);
+                })(el);
+                return parts.join('\n').trim();
+              }
               var host = (location.hostname || '').toLowerCase();
               var sels = host.indexOf('gemini') >= 0
-                ? ['model-response', 'message-content', '.response-container-content', '.model-response-text']
+                ? ['model-response', 'message-content', '.response-container-content', '.model-response-text', 'response-container']
                 : host.indexOf('claude') >= 0
                   ? ['div[data-is-streaming]', '.font-claude-response', '.font-claude-message', '[data-testid="chat-message-content"]']
                   : ['[data-message-author-role="assistant"]', 'model-response', 'article'];
               var nodes = [];
               for(var i=0;i<sels.length;i++){
-                var l = document.querySelectorAll(sels[i]);
-                if(l && l.length){ nodes = Array.prototype.slice.call(l); break; }
+                var l = deepQueryAll(sels[i], document);
+                if(l && l.length){ nodes = l; break; }
               }
               if(!nodes.length){
-                if(window.QAiBridge) window.QAiBridge.onError('No assistant message found on page');
+                if(window.QAiBridge) window.QAiBridge.onErrorCode('PATCH_PARSE_ERROR', 'No assistant message found on page');
                 return;
               }
               var latest = nodes[nodes.length - 1];
-              var raw = (latest.innerText || '').trim();
+              var raw = deepText(latest);
               if(raw.indexOf(TOK_SPLIT) < 0){
                 if(window.QAiBridge) window.QAiBridge.onNonPatch(raw.slice(0, 320));
                 return;
               }
-              var codes = latest.querySelectorAll('pre code, pre');
+              var codes = deepQueryAll('pre code, pre', latest);
               var picked = [];
               for(var c=0;c<codes.length;c++){
                 var t = (codes[c].textContent || '').trim();
@@ -78,7 +131,8 @@ class AiWebBridge(
                 if(fm) out = fm[0] + '\n' + out;
               }
               if(out.indexOf(TOK_END_PATCH) < 0) out = out + '\n' + TOK_END_PATCH;
-              if(window.QAiBridge) window.QAiBridge.onPatch(out);
+              var tKey = (latest.getAttribute && (latest.getAttribute('data-message-id') || latest.getAttribute('data-response-id') || latest.id)) || ('manual-' + nodes.length);
+              if(window.QAiBridge) window.QAiBridge.onPatchWithTurn(out, tKey);
             })();
         """.trimIndent()
         mainHandler.post { webView.evaluateJavascript(js, null) }
@@ -96,6 +150,16 @@ class AiWebBridge(
               var END_PATCH_RE = /={1,4}\s*END_PATCH\s*={1,4}/i;
               var PULL_START_RE = /={1,4}\s*PULL\s*={1,4}/i;
               var PULL_END_RE = /={1,4}\s*END_PULL\s*={1,4}/i;
+
+              var SOFT_WARN_IDLE_MS = 35000;
+              var HARD_STALL_IDLE_MS = 90000;
+              var MAX_CEILING_MS = 600000;
+              var PASSIVE_TTL_MS = 600000;
+
+              try {
+                if(window.__Q_AI_POLL){ clearInterval(window.__Q_AI_POLL); window.__Q_AI_POLL = null; }
+                if(window.__Q_AI_PASSIVE){ clearInterval(window.__Q_AI_PASSIVE); window.__Q_AI_PASSIVE = null; }
+              } catch(_) {}
 
               function isVisible(el){
                 if(!el) return false;
@@ -214,6 +278,20 @@ class AiWebBridge(
                   .trim();
               }
 
+              function nodeTurnKey(el, idx){
+                if(!el) return 'idx-' + idx;
+                try {
+                  var direct = (el.getAttribute && (el.getAttribute('data-message-id') || el.getAttribute('data-response-id') || el.id)) || '';
+                  if(direct) return direct;
+                  var box = el.closest && el.closest('[data-message-id], [data-response-id], .conversation-container[id], model-response[id]');
+                  if(box){
+                    var bid = box.getAttribute('data-message-id') || box.getAttribute('data-response-id') || box.id || '';
+                    if(bid) return bid;
+                  }
+                } catch(_) {}
+                return 'turn-' + idx;
+              }
+
               function isUserPromptNode(el, txt){
                 if(!el) return true;
                 try {
@@ -224,6 +302,8 @@ class AiWebBridge(
                   txt.indexOf('=== LIVE RENDER /trade') >= 0 ||
                   txt.indexOf('=== PATCH CONTRACT') >= 0 ||
                   txt.indexOf('==== SLICE:') >= 0 ||
+                  txt.indexOf('[DEV_HUB SLICE #') >= 0 ||
+                  txt.indexOf('[USER INSTRUCTION') >= 0 ||
                   txt.indexOf('Reply ONLY with:') >= 0
                 )) return true;
                 return false;
@@ -268,7 +348,6 @@ class AiWebBridge(
                   }
                   if(valid.length) return valid;
                 }
-                // Toolbar fallback: climb past icon-only action bar to the actual assistant response node
                 var actBtns = deepQueryAll('button[aria-label*="Good response" i], button[aria-label*="Thumbs up" i], button[aria-label*="Helpful" i], button[aria-label*="Redo" i], button[aria-label*="Regenerate" i]', document);
                 var fb = [];
                 for(var b=0;b<actBtns.length;b++){
@@ -280,7 +359,6 @@ class AiWebBridge(
                     var cleanPt = stripUiText(rawPt);
                     var enclosesUser = hasUserChild(p) || isUserPromptNode(p, rawPt);
                     if(enclosesUser){
-                      // Ancestor holds both user + model turn: pick the non-empty model sibling just before the toolbar branch
                       var sib = branch.previousElementSibling;
                       while(sib){
                         var sRaw = deepText(sib);
@@ -307,15 +385,32 @@ class AiWebBridge(
               function isGenerating(){
                 var stopSels = [
                   'button[aria-label*="Stop" i]',
+                  'button[aria-label*="Cancel" i]',
                   'button[data-testid="stop-button"]',
                   '[data-is-streaming="true"]',
+                  '[aria-busy="true"]',
                   'mat-progress-spinner',
-                  '.stop-icon'
+                  'mat-progress-bar',
+                  '.stop-icon',
+                  '.thinking-indicator'
                 ];
                 for(var i=0;i<stopSels.length;i++){
-                  var el = document.querySelector(stopSels[i]);
-                  if(el && isVisible(el)) return true;
+                  var hits = deepQueryAll(stopSels[i], document);
+                  for(var h=0;h<hits.length;h++){
+                    if(isVisible(hits[h])) return true;
+                  }
                 }
+                try {
+                  var btns = deepQueryAll('button', document);
+                  for(var bi=btns.length-1;bi>=0 && bi>=btns.length-24;bi--){
+                    var b = btns[bi];
+                    if(!isVisible(b)) continue;
+                    var t = (b.innerText || b.getAttribute('aria-label') || '').trim().toLowerCase();
+                    if(t === 'stop' || t === 'stop_circle' || t.indexOf('stop response') >= 0 || t.indexOf('stop generating') >= 0){
+                      return true;
+                    }
+                  }
+                } catch(_) {}
                 return false;
               }
 
@@ -364,7 +459,6 @@ class AiWebBridge(
                   return;
                 }
 
-                // Primary path for Quill (Gemini) & ProseMirror (ChatGPT/Claude): real selection + execCommand
                 var inserted = false;
                 try {
                   var sel = window.getSelection();
@@ -380,7 +474,6 @@ class AiWebBridge(
 
                 var currentTxt = (ed.innerText || ed.textContent || '').trim();
                 if(!inserted || currentTxt.length < Math.min(text.trim().length, 8)){
-                  // Fallback: build paragraph nodes for Quill/ProseMirror & clear ql-blank
                   try { ed.classList.remove('ql-blank'); } catch(_) {}
                   while(ed.firstChild) ed.removeChild(ed.firstChild);
                   var lines = text.split('\n');
@@ -400,13 +493,73 @@ class AiWebBridge(
 
               var ed = findEditor();
               if(!ed){
-                if(window.QAiBridge) window.QAiBridge.onError('AI input box not found (log in or wait for page load)');
+                if(window.QAiBridge) window.QAiBridge.onErrorCode('AI_INPUT_NOT_FOUND', 'AI input box not found (log in or wait for page load)');
                 return;
               }
 
+              // Normalized baseline snapshot (fixes false immediate match against previous PULL/assistant node)
               var baseNodes = getAssistantNodes();
               var baseCount = baseNodes.length;
-              var baseLastText = baseCount ? (baseNodes[baseCount - 1].innerText || '') : '';
+              var baseLastNode = baseCount ? baseNodes[baseCount - 1] : null;
+              var baseLastText = baseLastNode ? stripUiText(deepText(baseLastNode)) : '';
+              var baseLastSig = baseLastNode ? nodeTurnKey(baseLastNode, baseCount - 1) : '';
+
+              function isOldBaselineTurn(nodes, latest, txt){
+                if(nodes.length > baseCount) return false;
+                if(latest === baseLastNode) return true;
+                var curSig = nodeTurnKey(latest, nodes.length - 1);
+                if(baseLastSig && curSig === baseLastSig && baseLastText && txt === baseLastText) return true;
+                if(baseLastText && txt === baseLastText) return true;
+                return false;
+              }
+
+              function startPassiveLateObserver(reasonTag){
+                if(MODE !== 'PATCH') return;
+                try { if(window.__Q_AI_PASSIVE){ clearInterval(window.__Q_AI_PASSIVE); window.__Q_AI_PASSIVE = null; } } catch(_) {}
+                var passiveStarted = Date.now();
+                var pLastLen = 0;
+                var pStable = 0;
+                var lastSentSig = '';
+                if(window.QAiBridge) window.QAiBridge.onDebug('Passive late-arrival observer armed (' + reasonTag + ')');
+                window.__Q_AI_PASSIVE = setInterval(function(){
+                  if(Date.now() - passiveStarted > PASSIVE_TTL_MS){
+                    clearInterval(window.__Q_AI_PASSIVE);
+                    window.__Q_AI_PASSIVE = null;
+                    return;
+                  }
+                  var nodes = getAssistantNodes();
+                  if(!nodes.length) return;
+                  var latest = nodes[nodes.length - 1];
+                  var txt = stripUiText(deepText(latest));
+                  if(!txt || isOldBaselineTurn(nodes, latest, txt)) return;
+
+                  if(txt.length !== pLastLen){
+                    pLastLen = txt.length;
+                    pStable = 0;
+                  } else {
+                    pStable++;
+                  }
+
+                  var splitPos = txt.indexOf(TOK_SPLIT);
+                  if(splitPos < 0) return;
+
+                  var busyNow = false;
+                  try { busyNow = isGenerating(); } catch(_) {}
+                  var explicitEnd = END_PATCH_RE.test(txt.slice(splitPos));
+                  var settled = !busyNow && pStable >= 4;
+                  if(explicitEnd || settled){
+                    var patchBody = extractBestPatch(latest);
+                    if(patchBody && patchBody.indexOf(TOK_SPLIT) >= 0){
+                      var tKey = nodeTurnKey(latest, nodes.length - 1);
+                      var sig = tKey + ':' + patchBody.length + ':' + patchBody.slice(0, 48) + ':' + patchBody.slice(-48);
+                      if(sig !== lastSentSig){
+                        lastSentSig = sig;
+                        if(window.QAiBridge) window.QAiBridge.onLatePatch(patchBody, tKey);
+                      }
+                    }
+                  }
+                }, 750);
+              }
 
               writeToEditor(ed, PAYLOAD);
 
@@ -418,17 +571,16 @@ class AiWebBridge(
                   startWatcher();
                   return;
                 }
-                if(tries === 10){
-                  // Nudge editor once midway in case Quill delayed activating Send
+                if(tries === 45 || tries === 20){
                   try {
                     ed.focus();
                     ed.dispatchEvent(new InputEvent('input', {bubbles:true, data:' ', inputType:'insertText'}));
                   } catch(_) {}
                 }
                 if(tries > 0){
-                  setTimeout(function(){ clickSendAttempt(tries - 1); }, 50);
+                  setTimeout(function(){ clickSendAttempt(tries - 1); }, 100);
                 } else {
-                  if(window.QAiBridge) window.QAiBridge.onDebug('Send btn not found; trying Enter key');
+                  if(window.QAiBridge) window.QAiBridge.onDebug('Send btn not found after 6s; trying Enter key');
                   ed.focus();
                   ed.dispatchEvent(new KeyboardEvent('keydown', {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true, cancelable:true}));
                   ed.dispatchEvent(new KeyboardEvent('keyup', {key:'Enter', code:'Enter', keyCode:13, which:13, bubbles:true}));
@@ -441,67 +593,119 @@ class AiWebBridge(
                       fireClick(btn2);
                       startWatcher();
                     } else if(rem.length > 20 && !isGenerating()){
-                      if(window.QAiBridge) window.QAiBridge.onError('Prompt filled but Send button stayed disabled');
+                      startPassiveLateObserver('send-disabled-fallback');
+                      if(window.QAiBridge) window.QAiBridge.onErrorCode('AI_STALLED_NO_OUTPUT', 'Prompt filled but Send button stayed disabled');
                     } else {
                       startWatcher();
                     }
-                  }, 450);
+                  }, 500);
                 }
               }
 
               function startWatcher(){
                 if(window.__Q_AI_POLL){ clearInterval(window.__Q_AI_POLL); window.__Q_AI_POLL = null; }
                 var startedAt = Date.now();
+                var lastActivityAt = startedAt;
+                var lastHeartbeatEmitAt = 0;
                 var lastLen = 0;
+                var lastNodeCount = baseCount;
                 var stableTicks = 0;
                 var loggedFirstChunk = false;
                 var loggedDomDiag = false;
                 var loggedReadyDiag = false;
+                var softWarned = false;
+                var lastSlowEmitAt = 0;
                 var done = false;
 
                 window.__Q_AI_POLL = setInterval(function(){
                   if(done) return;
-                  var elapsed = Date.now() - startedAt;
-                  if(elapsed > 180000){
-                    clearInterval(window.__Q_AI_POLL);
-                    window.__Q_AI_POLL = null;
-                    if(window.QAiBridge) window.QAiBridge.onError('AI response timed out (3m)');
-                    return;
-                  }
-
-                  var nodes = getAssistantNodes();
-                  if(!nodes.length){
-                    if(!loggedDomDiag && elapsed > 8000){
-                      loggedDomDiag = true;
-                      var tail = deepText(document.body).slice(-160).replace(/\s+/g, ' ');
-                      if(window.QAiBridge) window.QAiBridge.onDebug('DOM diag (8s, 0 nodes) url=' + location.href + ' tail=' + tail);
-                    }
-                    return;
-                  }
-                  var latest = nodes[nodes.length - 1];
-                  var txt = stripUiText(deepText(latest));
-                  if(!txt) return;
-                  if(nodes.length <= baseCount && txt === baseLastText) return;
-
-                  if(!loggedFirstChunk && txt.length > 15){
-                    loggedFirstChunk = true;
-                    if(window.QAiBridge) window.QAiBridge.onDebug('Stream started (nodes=' + nodes.length + ', len=' + txt.length + '): ' + txt.slice(0, 90).replace(/\s+/g, ' '));
-                  }
-
-                  if(txt.length !== lastLen){
-                    lastLen = txt.length;
-                    stableTicks = 0;
-                    try { if(window.QAiBridge) window.QAiBridge.onStream(lastLen); } catch(se) {
-                      if(window.QAiBridge) window.QAiBridge.onDebug('onStream err: ' + se);
-                    }
-                  } else {
-                    stableTicks++;
-                  }
+                  var now = Date.now();
+                  var elapsed = now - startedAt;
 
                   var busy = false;
                   try { busy = isGenerating(); } catch(ge) {
                     if(window.QAiBridge) window.QAiBridge.onDebug('isGenerating err: ' + ge);
                   }
+
+                  var nodes = getAssistantNodes();
+                  var hasNewTurn = false;
+                  var latest = null;
+                  var txt = '';
+
+                  if(nodes.length){
+                    latest = nodes[nodes.length - 1];
+                    txt = stripUiText(deepText(latest));
+                    if(txt && !isOldBaselineTurn(nodes, latest, txt)){
+                      hasNewTurn = true;
+                    }
+                  } else if(!loggedDomDiag && elapsed > 10000){
+                    loggedDomDiag = true;
+                    var tail = deepText(document.body).slice(-160).replace(/\s+/g, ' ');
+                    if(window.QAiBridge) window.QAiBridge.onDebug('DOM diag (10s, 0 nodes) url=' + location.href + ' tail=' + tail);
+                  }
+
+                  // Activity-aware heartbeat detection
+                  var activityKind = '';
+                  if(nodes.length !== lastNodeCount){
+                    lastNodeCount = nodes.length;
+                    lastActivityAt = now;
+                    activityKind = 'NODE_MOUNT';
+                  }
+                  if(hasNewTurn && txt.length !== lastLen){
+                    lastLen = txt.length;
+                    stableTicks = 0;
+                    lastActivityAt = now;
+                    activityKind = 'STREAMING';
+                    if(!loggedFirstChunk && txt.length > 15){
+                      loggedFirstChunk = true;
+                      if(window.QAiBridge) window.QAiBridge.onDebug('Stream started (nodes=' + nodes.length + ', len=' + txt.length + '): ' + txt.slice(0, 90).replace(/\s+/g, ' '));
+                    }
+                    try { if(window.QAiBridge) window.QAiBridge.onStream(lastLen); } catch(_) {}
+                  } else if(hasNewTurn){
+                    stableTicks++;
+                  }
+
+                  if(busy){
+                    lastActivityAt = now;
+                    if(!activityKind) activityKind = hasNewTurn ? 'STREAMING' : 'THINKING';
+                  }
+
+                  if(activityKind){
+                    var wasSlow = softWarned;
+                    if(wasSlow) softWarned = false;
+                    if(wasSlow || activityKind === 'NODE_MOUNT' || (now - lastHeartbeatEmitAt >= 1200)){
+                      lastHeartbeatEmitAt = now;
+                      var emitKind = wasSlow ? 'RECOVERED' : activityKind;
+                      try { if(window.QAiBridge) window.QAiBridge.onHeartbeat(emitKind, lastLen, busy, elapsed); } catch(_) {}
+                    }
+                  }
+
+                  var idleMs = now - lastActivityAt;
+
+                  // Soft amber warning (listener stays ALIVE)
+                  if(idleMs >= SOFT_WARN_IDLE_MS && idleMs < HARD_STALL_IDLE_MS && elapsed < MAX_CEILING_MS){
+                    if(!softWarned || (now - lastSlowEmitAt >= 10000)){
+                      softWarned = true;
+                      lastSlowEmitAt = now;
+                      if(window.QAiBridge) window.QAiBridge.onSlowWarning(Math.round(idleMs / 1000), Math.round(elapsed / 1000), busy);
+                    }
+                  }
+
+                  // Hard stall only after genuine inactivity OR overall safety ceiling -> hands off to passive late-arrival observer
+                  if((idleMs >= HARD_STALL_IDLE_MS && !busy) || elapsed >= MAX_CEILING_MS){
+                    done = true;
+                    clearInterval(window.__Q_AI_POLL);
+                    window.__Q_AI_POLL = null;
+                    startPassiveLateObserver(elapsed >= MAX_CEILING_MS ? 'ceiling' : 'inactivity-stall');
+                    var why = elapsed >= MAX_CEILING_MS
+                      ? ('Exceeded ' + Math.round(MAX_CEILING_MS / 60000) + 'm ceiling (passive late-patch watcher active)')
+                      : ('No DOM/stream activity for ' + Math.round(idleMs / 1000) + 's (passive late-patch watcher active)');
+                    if(window.QAiBridge) window.QAiBridge.onErrorCode('AI_STALLED_NO_OUTPUT', why);
+                    return;
+                  }
+
+                  if(!hasNewTurn) return;
+
                   if(MODE === 'READY'){
                     var readyTxt = txt;
                     if(!/READY\s*\(/i.test(readyTxt) && nodes.length > 1){
@@ -526,7 +730,7 @@ class AiWebBridge(
 
                   if(MODE === 'INFO'){
                     var stillThinking = txt.length < 24 || /^(gemini said\s*)?(thinking|searching|analyzing|loading|show thinking)/i.test(txt);
-                    if(!busy && stableTicks >= 10 && elapsed > 2000 && !stillThinking){
+                    if(!busy && stableTicks >= 12 && elapsed > 2000 && !stillThinking){
                       done = true;
                       clearInterval(window.__Q_AI_POLL);
                       window.__Q_AI_POLL = null;
@@ -537,7 +741,7 @@ class AiWebBridge(
 
                   var splitPos = txt.indexOf(TOK_SPLIT);
                   var hasExplicitEndPatch = splitPos >= 0 && END_PATCH_RE.test(txt.slice(splitPos));
-                  var hasSettledPatch = splitPos >= 0 && !busy && stableTicks >= 8;
+                  var hasSettledPatch = splitPos >= 0 && !busy && stableTicks >= 10;
 
                   if(hasExplicitEndPatch || hasSettledPatch){
                     var patchBody = extractBestPatch(latest);
@@ -545,8 +749,9 @@ class AiWebBridge(
                       done = true;
                       clearInterval(window.__Q_AI_POLL);
                       window.__Q_AI_POLL = null;
-                      if(window.QAiBridge) window.QAiBridge.onDebug('Patch matched (explicitEnd=' + hasExplicitEndPatch + ', len=' + patchBody.length + ')');
-                      if(window.QAiBridge) window.QAiBridge.onPatch(patchBody);
+                      var tKey = nodeTurnKey(latest, nodes.length - 1);
+                      if(window.QAiBridge) window.QAiBridge.onDebug('Patch matched (explicitEnd=' + hasExplicitEndPatch + ', turn=' + tKey + ', len=' + patchBody.length + ')');
+                      if(window.QAiBridge) window.QAiBridge.onPatchWithTurn(patchBody, tKey);
                     }
                     return;
                   }
@@ -562,18 +767,20 @@ class AiWebBridge(
                     return;
                   }
 
-                  var looksThinking = txt.length < 36 || /\b(thinking|searching|analyzing|loading|show thinking|finding where|looking for|weighing|checking|inspecting)\b/i.test(txt.slice(0, 220));
-                  if(!busy && stableTicks >= 35 && elapsed > 6000 && !looksThinking){
+                  var hasPartialContract = txt.indexOf('==== FILE:') >= 0 || PULL_START_RE.test(txt) || txt.indexOf('```') >= 0;
+                  var looksThinking = txt.length < 48 || hasPartialContract || /\b(thinking|searching|analyzing|loading|show thinking|finding where|looking for|weighing|checking|inspecting|reading|reviewing|locating|preparing|generating|let me)\b/i.test(txt.slice(0, 260));
+                  if(!busy && stableTicks >= 80 && elapsed > 12000 && !looksThinking){
                     done = true;
                     clearInterval(window.__Q_AI_POLL);
                     window.__Q_AI_POLL = null;
-                    if(window.QAiBridge) window.QAiBridge.onDebug('Settled non-patch reply (' + txt.length + 'c): ' + txt.slice(0, 140).replace(/\s+/g, ' '));
+                    startPassiveLateObserver('non-patch-settle');
+                    if(window.QAiBridge) window.QAiBridge.onDebug('Settled non-patch reply (' + txt.length + 'c) -> passive observer armed');
                     if(window.QAiBridge) window.QAiBridge.onNonPatch(txt.slice(0, 280));
                   }
                 }, 150);
               }
 
-              setTimeout(function(){ clickSendAttempt(20); }, 30);
+              setTimeout(function(){ clickSendAttempt(60); }, 40);
             })();
         """.trimIndent()
 
@@ -582,7 +789,7 @@ class AiWebBridge(
 
     @JavascriptInterface
     fun onReady(reply: String) {
-        Log.d(TAG, "AI READY captured (${reply.length} chars)")
+        Log.i(WATCH_TAG, "AI_READY chars=${reply.length}")
         mainHandler.post { onReadyDetected(reply) }
     }
 
@@ -591,19 +798,42 @@ class AiWebBridge(
         val specs = rawSpecs.lines()
             .map { it.trim().removePrefix("-").removePrefix("*").trim() }
             .filter { it.isNotEmpty() && !it.startsWith("```") }
-        Log.d(TAG, "AI PULL captured: $specs")
+        Log.i(WATCH_TAG, "AI_PULL specs=$specs")
         mainHandler.post { onPullDetected(specs) }
     }
 
     @JavascriptInterface
     fun onPatch(rawPatch: String) {
-        Log.d(TAG, "AI PATCH captured (${rawPatch.length} chars)")
-        mainHandler.post { onPatchDetected(rawPatch) }
+        onPatchWithTurn(rawPatch, "legacy")
+    }
+
+    @JavascriptInterface
+    fun onPatchWithTurn(rawPatch: String, turnKey: String) {
+        Log.i(WATCH_TAG, "AI_PATCH_CAPTURED turn=$turnKey chars=${rawPatch.length}")
+        mainHandler.post { onPatchDetected(rawPatch, turnKey) }
+    }
+
+    @JavascriptInterface
+    fun onLatePatch(rawPatch: String, turnKey: String) {
+        Log.i(WATCH_TAG, "LATE_PATCH_CAPTURED turn=$turnKey chars=${rawPatch.length}")
+        mainHandler.post { onLatePatchDetected(rawPatch, turnKey) }
+    }
+
+    @JavascriptInterface
+    fun onSlowWarning(idleSec: Int, totalSec: Int, generating: Boolean) {
+        Log.w(WATCH_TAG, "SLOW_WARNING idleSec=$idleSec totalSec=$totalSec generating=$generating")
+        mainHandler.post { onSlowWarning.invoke(idleSec, totalSec, generating) }
+    }
+
+    @JavascriptInterface
+    fun onHeartbeat(kind: String, charCount: Int, generating: Boolean, elapsedMs: Long) {
+        Log.d(WATCH_TAG, "HEARTBEAT kind=$kind chars=$charCount gen=$generating elapsedMs=$elapsedMs")
+        mainHandler.post { onHeartbeat.invoke(kind, charCount, generating, elapsedMs) }
     }
 
     @JavascriptInterface
     fun onNonPatch(preview: String) {
-        Log.w(TAG, "AI replied without patch: ${preview.replace('\n', ' ').take(160)}")
+        Log.w(WATCH_TAG, "NON_PATCH_REPLY preview=${preview.replace('\n', ' ').take(120)}")
         mainHandler.post { onNonPatchReply(preview) }
     }
 
@@ -615,11 +845,17 @@ class AiWebBridge(
     @JavascriptInterface
     fun onDebug(msg: String) {
         Log.d(TAG, msg)
+        Log.d(WATCH_TAG, msg)
     }
 
     @JavascriptInterface
     fun onError(reason: String) {
-        Log.w(TAG, "AI Bridge error: $reason")
-        mainHandler.post { onBridgeError(reason) }
+        onErrorCode("AI_STALLED_NO_OUTPUT", reason)
+    }
+
+    @JavascriptInterface
+    fun onErrorCode(code: String, reason: String) {
+        Log.w(WATCH_TAG, "BRIDGE_ERROR code=$code reason=$reason")
+        mainHandler.post { onBridgeError(code, reason) }
     }
 }

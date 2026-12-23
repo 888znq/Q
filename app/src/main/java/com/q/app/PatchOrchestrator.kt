@@ -13,21 +13,30 @@ import android.view.inputmethod.InputMethodManager
 import android.webkit.WebView
 import android.widget.Button
 import android.widget.EditText
+import android.widget.LinearLayout
+import android.widget.TextView
 import org.json.JSONObject
+import java.security.MessageDigest
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 
 object PatchOrchestrator {
     private const val TAG = "PatchOrchestrator"
+    private const val WATCH_TAG = "QPatchWatcher"
     private const val PREFS_NAME = "q_cutter_workspace_v1"
     private const val KEY_TOP_URL = "top_url"
     private const val KEY_ACTIVE_REPO = "active_patch_repo"
 
-    private const val MAX_PULL_HOPS = 3
+    private const val MAX_PULL_HOPS = 8
     private const val MAX_REPAIR_RETRIES = 3
+    private const val PHASE_B_OP_TIMEOUT_MS = 60_000L
+    private const val MAX_APPLIED_HASH_HISTORY = 64
 
     private val TOK_SPLIT = "===" + "SPLIT" + "==="
     private val TOK_BLOCK = "===" + "BLOCK" + "==="
@@ -35,18 +44,43 @@ object PatchOrchestrator {
     private val TOK_PULL = "===" + "PULL" + "==="
     private val TOK_END_PULL = "===" + "END_PULL" + "==="
 
+    private enum class PipelinePhase {
+        IDLE,
+        PHASE_A_INIT,
+        PHASE_A_SLICE,
+        PHASE_A_GENERATING,
+        PHASE_A_PULL,
+        PHASE_A_SLOW,
+        PHASE_B_APPLYING,
+        SUCCESS,
+        ERROR
+    }
+
     private data class FilePatch(val path: String, val patchBody: String)
     private data class CommittedFile(val repo: String, val path: String, val prevBlobSha: String, val commitSha: String)
+    private data class PendingLatePatch(
+        val rawPatch: String,
+        val turnKey: String,
+        val contentHash: String,
+        val filePaths: List<String>,
+        val promptTurnId: Int
+    )
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val io = Executors.newSingleThreadExecutor()
+    private val applyNetIo = Executors.newCachedThreadPool()
     private val hotCacheIo = Executors.newSingleThreadExecutor()
     private val busy = AtomicBoolean(false)
+    private val promptTurnSeq = AtomicInteger(0)
 
     private var activityRef: Activity? = null
     private var topWebViewRef: WebView? = null
     private var bottomWebViewRef: WebView? = null
     private var loopFillRef: View? = null
+    private var loopStatusBarRef: LinearLayout? = null
+    private var loopStatusTextRef: TextView? = null
+    private var btnApplyLateRef: Button? = null
+    private var btnDismissStatusRef: TextView? = null
     private var barPromptRef: EditText? = null
     private var btnPayloadRef: Button? = null
     private var onFlashRef: ((String, String, String) -> Unit)? = null
@@ -59,13 +93,20 @@ object PatchOrchestrator {
     private var pullHopCount = 0
     private var repairAttempts = 0
     private var lastErrorFingerprint = ""
-    private var lastCapturedPatchHash = 0
+    private var lastBatchPatchHash = ""
+    private var currentPhase = PipelinePhase.IDLE
     private var currentPct = 0
     private var currentStatus = "TAP RED \u25B2 TO INIT"
+
+    // Strict session-wide SHA-256 idempotency sets
+    private val appliedPatchHashes = LinkedHashSet<String>()
+    private val inFlightPatchHashes = HashSet<String>()
+    @Volatile private var pendingLatePatch: PendingLatePatch? = null
 
     private val logs = ArrayDeque<String>()
     private val lastCommitBatch = mutableListOf<CommittedFile>()
     private var hotCacheRunnable: Runnable? = null
+    private var statusAutoHideRunnable: Runnable? = null
 
     fun attach(
         activity: Activity,
@@ -75,12 +116,20 @@ object PatchOrchestrator {
         barPrompt: EditText,
         btnPayload: Button,
         dp: Float,
-        onFlash: (title: String, sub: String, tone: String) -> Unit
+        onFlash: (title: String, sub: String, tone: String) -> Unit,
+        loopStatusBar: LinearLayout? = null,
+        loopStatusText: TextView? = null,
+        btnApplyLate: Button? = null,
+        btnDismissStatus: TextView? = null
     ) {
         activityRef = activity
         topWebViewRef = topWebView
         bottomWebViewRef = bottomWebView
         loopFillRef = loopFill
+        loopStatusBarRef = loopStatusBar
+        loopStatusTextRef = loopStatusText
+        btnApplyLateRef = btnApplyLate
+        btnDismissStatusRef = btnDismissStatus
         barPromptRef = barPrompt
         btnPayloadRef = btnPayload
         dpVal = dp
@@ -89,46 +138,48 @@ object PatchOrchestrator {
         val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         activeRepo = prefs.getString(KEY_ACTIVE_REPO, "FFTBOT") ?: "FFTBOT"
 
-        // Migrate any old fftbot-ofa6 or drvbot top URL straight to fftbot-8edi.onrender.com
         val savedTop = prefs.getString(KEY_TOP_URL, "") ?: ""
         if (savedTop.isBlank() || savedTop.contains("fftbot-ofa6") || savedTop.contains("drvbot-bridge")) {
             prefs.edit().putString(KEY_TOP_URL, DevHubClient.FFTBOT_RENDER_URL).apply()
             mainHandler.post { topWebView.loadUrl(DevHubClient.FFTBOT_RENDER_URL) }
         }
 
-        // Configure Always-On HotCache endpoints for Gemini 4 Live
         HotCacheStore.setEndpoints(
             activity,
             todayUrl = DevHubClient.DEV_HUB_URL + "?action=hotcache&scope=today&format=raw",
             historyUrl = DevHubClient.DEV_HUB_URL + "?action=hotcache&scope=history"
         )
 
-        // Attach headless AI WebView bridge
         bridge = prepareAiView(bottomWebView)
 
-        // Wire Red/Cyan Payload Button (Tap = Step 1 Init or Step 3 3-in-1 Payload | Long-Press = Diagnostics)
         btnPayload.setOnClickListener { triggerPayload() }
         btnPayload.setOnLongClickListener {
             showControlDrawer()
             true
         }
 
-        // Tap 3dp progress strip -> open Diagnostics / Rollback / Repo Switch drawer
         (loopFill.parent as? View)?.setOnClickListener { showControlDrawer() }
+        loopStatusBar?.setOnClickListener { showControlDrawer() }
+        btnApplyLate?.setOnClickListener { applyPendingLatePatch() }
+        btnDismissStatus?.setOnClickListener {
+            pendingLatePatch = null
+            hideStatusBar()
+        }
 
-        // Stop periodic sync cleanly if activity view detaches
         loopFill.addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
             override fun onViewAttachedToWindow(v: View) {}
             override fun onViewDetachedFromWindow(v: View) {
                 hotCacheRunnable?.let { mainHandler.removeCallbacks(it) }
-                bridge?.stopWatching()
+                statusAutoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+                bridge?.stopWatching(keepPassive = false)
             }
         })
 
         sessionReady = false
+        currentPhase = PipelinePhase.IDLE
         syncPayloadVisual()
-        setProgress(0, "#00F5D4", "IDLE · TAP RED \u25B2 ($activeRepo)")
-        log("DEV_HUB v4.1 armed (repo=$activeRepo)")
+        setProgress(0, "#00F5D4", "IDLE · TAP RED \u25B2 ($activeRepo)", showBar = false)
+        log("DEV_HUB v4.1 armed (repo=$activeRepo, TwoPhaseWatcher+SHA256)")
         startHotCacheAutoSync()
         LocalRepoCache.prewarm(activeRepo) { log(it) }
     }
@@ -139,10 +190,13 @@ object PatchOrchestrator {
             webView = web,
             onReadyDetected = { reply -> handleAiReady(reply) },
             onPullDetected = { specs -> handleAiPull(specs) },
-            onPatchDetected = { raw -> handleAiPatch(raw) },
+            onPatchDetected = { raw, turnKey -> handleAiPatch(raw, turnKey, isLateRecovery = false) },
             onNonPatchReply = { preview -> handleNonPatchReply(preview) },
             onStreamProgress = { chars -> handleAiStream(chars) },
-            onBridgeError = { reason -> handleLoopError("AI BRIDGE ERROR", reason) }
+            onBridgeError = { code, reason -> handlePhaseAError(code, reason) },
+            onSlowWarning = { idleSec, totalSec, gen -> handlePhaseASlowWarning(idleSec, totalSec, gen) },
+            onHeartbeat = { kind, chars, gen, elapsedMs -> handlePhaseAHeartbeat(kind, chars, gen, elapsedMs) },
+            onLatePatchDetected = { raw, turnKey -> handleLatePatchArrival(raw, turnKey) }
         ).also { it.attach() }
     }
 
@@ -159,13 +213,15 @@ object PatchOrchestrator {
     fun isBusy(): Boolean = busy.get()
 
     fun onAiProviderSwitched() {
-        bridge?.stopWatching()
+        bridge?.stopWatching(keepPassive = false)
         busy.set(false)
         sessionReady = false
         pullHopCount = 0
         repairAttempts = 0
+        pendingLatePatch = null
+        currentPhase = PipelinePhase.IDLE
         syncPayloadVisual()
-        setProgress(0, "#00F5D4", "AI SWITCHED · TAP RED \u25B2")
+        setProgress(0, "#00F5D4", "AI SWITCHED · TAP RED \u25B2", showBar = false)
         log("AI provider switched -> session gate reset to RED")
     }
 
@@ -194,9 +250,12 @@ object PatchOrchestrator {
         pullHopCount = 0
         repairAttempts = 0
         lastErrorFingerprint = ""
-        setProgress(14, "#00F5D4", "STEP 1: PULLING $activeRepo INIT...")
+        pendingLatePatch = null
+        currentPhase = PipelinePhase.PHASE_A_INIT
+        setProgress(14, "#00F5D4", "STEP 1: PULLING $activeRepo INIT...", showBar = true)
         flash("RED \u25B2 INIT", "Pulling $activeRepo map + Today Hot Cache...", "red")
         log("Step 1: Fetching DEV_HUB prompt pack for $activeRepo")
+        Log.i(WATCH_TAG, "PHASE_A_INIT repo=$activeRepo")
         updateHotCacheLoop("STEP 1: Fetching $activeRepo init prompt", "")
 
         io.execute {
@@ -222,12 +281,12 @@ object PatchOrchestrator {
                 val initPrompt = serverPack.trim()
 
                 mainHandler.post {
-                    setProgress(22, "#00F5D4", "INJECTING 1ST PROMPT...")
+                    setProgress(22, "#00F5D4", "INJECTING 1ST PROMPT...", showBar = true)
                     log("Injecting Step 1 v4.1 init (${initPrompt.length} chars) into AI pane")
                     focusAiPaneAndInject(initPrompt, "READY")
                 }
             } catch (e: Throwable) {
-                mainHandler.post { handleLoopError("DEV_HUB INIT FAILED", e.message ?: "Network error") }
+                mainHandler.post { handleLoopError("APPLY_API_FAILED", "DEV_HUB INIT FAILED: ${e.message ?: "Network error"}", keepPassive = false) }
             }
         }
     }
@@ -235,14 +294,15 @@ object PatchOrchestrator {
     private fun handleAiReady(reply: String) {
         busy.set(false)
         sessionReady = true
+        currentPhase = PipelinePhase.IDLE
         syncPayloadVisual()
-        setProgress(30, "#10B981", "$activeRepo READY")
+        setProgress(30, "#10B981", "$activeRepo READY", showBar = true, autoHideMs = 2500L)
         flash("REPO PULLED -> READY", "Cyan \u25B2 armed for $activeRepo", "green")
         log("AI confirmed READY: ${reply.take(80)}")
+        Log.i(WATCH_TAG, "PHASE_A_READY repo=$activeRepo")
         updateHotCacheLoop("READY ($activeRepo)", "")
     }
 
-    // ---- FOCUS HANDOFF: Release barPrompt keyboard & give Android View focus to bottomWebView ----
     private fun focusAiPaneAndInject(text: String, expectMode: String) {
         val act = activityRef
         val prompt = barPromptRef
@@ -281,15 +341,17 @@ object PatchOrchestrator {
         pullHopCount = 0
         repairAttempts = 0
         lastErrorFingerprint = ""
-        lastCapturedPatchHash = 0
+        pendingLatePatch = null
+        val turnId = promptTurnSeq.incrementAndGet()
 
         barPromptRef?.setText("")
         val isTradeQuery = activeRepo.equals("FFTBOT", ignoreCase = true) && isTradeAnalysisPrompt(userPrompt)
 
         if (isTradeQuery) {
-            setProgress(44, "#00F5D4", "PULLING LIVE RENDER /trade...")
+            currentPhase = PipelinePhase.PHASE_A_GENERATING
+            setProgress(44, "#00F5D4", "PULLING LIVE RENDER /trade...", showBar = true)
             flash("LIVE TRADE FETCH", "Fetching Render /trade + DEV_HUB HotCache...", "cyan")
-            log("Step 3 (TRADE QUERY): ${userPrompt.take(100)}")
+            log("Step 3 (TRADE QUERY #$turnId): ${userPrompt.take(100)}")
             updateHotCacheLoop("STEP 3: Fetching live trade telemetry", "")
 
             io.execute {
@@ -300,7 +362,7 @@ object PatchOrchestrator {
                         "=== LIVE RENDER /trade ERROR: ${e.message} ===\n"
                     }
                     val hubBlock = HotCacheStore.buildContextSnapshot(activityRef).trim()
-                        refreshHotCacheOnce(force = false)
+                    refreshHotCacheOnce(force = false)
 
                     val tradePayload = buildString {
                         append("[USER TRADE QUESTION — Live FFTBOT Telemetry]\n")
@@ -315,21 +377,23 @@ object PatchOrchestrator {
                     }
 
                     mainHandler.post {
-                        setProgress(56, "#00F5D4", "INJECTING TRADE DATA...")
+                        setProgress(56, "#00F5D4", "INJECTING TRADE DATA...", showBar = true)
                         flash("TRADE DATA -> AI", "Injected live Render /trade snapshot", "cyan")
                         log("Injecting live trade telemetry (${tradePayload.length} chars)")
                         focusAiPaneAndInject(tradePayload, "INFO")
                     }
                 } catch (e: Throwable) {
-                    mainHandler.post { handleLoopError("TRADE FETCH FAILED", e.message ?: "Network error") }
+                    mainHandler.post { handleLoopError("APPLY_API_FAILED", "TRADE FETCH FAILED: ${e.message ?: "Network error"}", keepPassive = false) }
                 }
             }
             return
         }
 
-        setProgress(42, "#00F5D4", "SLICING $activeRepo CODE...")
+        currentPhase = PipelinePhase.PHASE_A_SLICE
+        setProgress(42, "#00F5D4", "SLICING $activeRepo CODE...", showBar = true)
         flash("CYAN \u25B2 SLICING", "Auto-slicing $activeRepo via DEV_HUB...", "cyan")
-        log("Step 3: User prompt -> ${userPrompt.take(100)}")
+        log("Step 3 (Turn #$turnId): User prompt -> ${userPrompt.take(100)}")
+        Log.i(WATCH_TAG, "PHASE_A_START turn=$turnId repo=$activeRepo")
         updateHotCacheLoop("STEP 3: Auto-slicing $activeRepo", "")
 
         io.execute {
@@ -355,24 +419,146 @@ object PatchOrchestrator {
                 }
 
                 mainHandler.post {
-                    setProgress(52, "#00F5D4", "INJECTING 3-IN-1 PAYLOAD...")
+                    currentPhase = PipelinePhase.PHASE_A_GENERATING
+                    setProgress(52, "#00F5D4", "Generating patch...", showBar = true)
                     flash("PAYLOAD -> AI PANE", "Injected prompt + slice + patch rules", "purple")
                     log("Injecting 3-in-1 payload (${fullPayload.length} chars)")
                     focusAiPaneAndInject(fullPayload, "PATCH")
                 }
             } catch (e: Throwable) {
-                mainHandler.post { handleLoopError("SLICE FAILED", e.message ?: "DEV_HUB slice error") }
+                mainHandler.post { handleLoopError("APPLY_API_FAILED", "SLICE FAILED: ${e.message ?: "DEV_HUB slice error"}", keepPassive = false) }
             }
         }
     }
 
     private fun handleNonPatchReply(preview: String) {
         busy.set(false)
-        setProgress(30, "#10B981", "AI REPLIED (READY)")
+        currentPhase = PipelinePhase.IDLE
+        setProgress(30, "#10B981", "AI REPLIED (PASSIVE WATCH ON)", showBar = true, autoHideMs = 4000L)
         val clean = preview.replace("\n", " ").trim()
         flash("AI REPLIED", clean.take(78), "green")
-        log("AI replied (non-patch): ${clean.take(140)}")
+        log("AI replied (non-patch; passive late watcher kept alive): ${clean.take(140)}")
         updateHotCacheLoop("AI REPLIED", clean.take(240))
+    }
+
+    private fun handlePhaseAHeartbeat(kind: String, chars: Int, generating: Boolean, elapsedMs: Long) {
+        if (!busy.get()) return
+        if (currentPhase == PipelinePhase.PHASE_B_APPLYING) return
+        val sec = (elapsedMs / 1000L).toInt()
+        if (kind == "RECOVERED") {
+            Log.i(WATCH_TAG, "HEARTBEAT_RECOVERED chars=$chars gen=$generating elapsedSec=$sec")
+            log("AI activity resumed after slow warning (${chars}c, ${sec}s)")
+        }
+        currentPhase = PipelinePhase.PHASE_A_GENERATING
+        val pct = (54 + (chars / 180).coerceAtMost(18)).coerceIn(54, 72)
+        val label = when {
+            chars > 0 -> "Generating patch (${chars}c · ${sec}s)..."
+            generating -> "Generating patch (thinking ${sec}s)..."
+            else -> "Waiting for AI (${sec}s)..."
+        }
+        setProgress(pct, "#00F5D4", label, showBar = true)
+    }
+
+    private fun handlePhaseASlowWarning(idleSec: Int, totalSec: Int, generating: Boolean) {
+        if (!busy.get() || currentPhase == PipelinePhase.PHASE_B_APPLYING) return
+        currentPhase = PipelinePhase.PHASE_A_SLOW
+        val label = "Slow (${idleSec}s idle) — still listening for patch..."
+        setProgress(currentPct.coerceAtLeast(60), "#F59E0B", label, showBar = true)
+        flash("STILL LISTENING", "Taking longer than usual (${totalSec}s) — watcher active", "amber")
+        log("SLOW_WARNING: idle=${idleSec}s total=${totalSec}s gen=$generating (watcher stays alive)")
+        updateHotCacheLoop("SLOW WAIT (${idleSec}s)", "Still listening")
+    }
+
+    private fun handlePhaseAError(code: String, reason: String) {
+        Log.w(WATCH_TAG, "PHASE_A_STALL code=$code reason=$reason")
+        // Keep passive late-arrival observer running when a PATCH watch stalls
+        val keepPassive = (code == "AI_STALLED_NO_OUTPUT")
+        handleLoopError(code, reason, keepPassive = keepPassive)
+    }
+
+    private fun handleLatePatchArrival(rawPatch: String, turnKey: String) {
+        val files = splitMultiFilePatch(rawPatch)
+        if (files.isEmpty()) {
+            Log.d(WATCH_TAG, "LATE_PATCH_IGNORED_UNPARSEABLE turn=$turnKey len=${rawPatch.length}")
+            return
+        }
+        val contentHash = computePatchHash(files)
+        val alreadyDone = synchronized(appliedPatchHashes) {
+            appliedPatchHashes.contains(contentHash) || inFlightPatchHashes.contains(contentHash)
+        }
+        if (alreadyDone) {
+            Log.i(WATCH_TAG, "IDEMPOTENCY_CHECK hash=${contentHash.take(12)} turn=$turnKey result=DUPLICATE_SKIP (late)")
+            return
+        }
+
+        // If we are still actively listening in Phase A (including Amber Slow), auto-resume straight into Phase B!
+        if (busy.get() && currentPhase != PipelinePhase.PHASE_B_APPLYING) {
+            Log.i(WATCH_TAG, "LATE_PATCH_AUTO_RESUME hash=${contentHash.take(12)} turn=$turnKey files=${files.map { it.path }}")
+            handleAiPatch(rawPatch, turnKey, isLateRecovery = true)
+            return
+        }
+
+        // Otherwise (after hard stall red bar or non-patch settle), surface 1-tap recovery banner without dropping the patch
+        val existing = pendingLatePatch
+        if (existing != null && existing.contentHash == contentHash) return
+
+        val pending = PendingLatePatch(
+            rawPatch = rawPatch,
+            turnKey = turnKey,
+            contentHash = contentHash,
+            filePaths = files.map { it.path },
+            promptTurnId = promptTurnSeq.get()
+        )
+        pendingLatePatch = pending
+        Log.i(WATCH_TAG, "LATE_PATCH_STAGED hash=${contentHash.take(12)} turn=$turnKey files=${pending.filePaths}")
+        log("LATE PATCH READY (${pending.filePaths.size} file · ${contentHash.take(8)}): ${pending.filePaths}")
+        setProgress(
+            75,
+            "#F59E0B",
+            "Late patch ready (${files.size}f · ${contentHash.take(6)})",
+            showBar = true,
+            showApplyBtn = true
+        )
+        flash("LATE PATCH DETECTED", "Tap APPLY PATCH (${files.size} file · ${contentHash.take(6)})", "amber")
+        updateHotCacheLoop("LATE PATCH READY (${contentHash.take(6)})", "")
+    }
+
+    fun applyPendingLatePatch() {
+        val pending = pendingLatePatch
+        if (pending == null) {
+            flash("NO PENDING PATCH", "Nothing waiting to recover", "amber")
+            return
+        }
+        if (busy.get()) {
+            flash("LOOP BUSY", currentStatus, "amber")
+            return
+        }
+        pendingLatePatch = null
+        Log.i(WATCH_TAG, "LATE_PATCH_USER_APPLY hash=${pending.contentHash.take(12)} turn=${pending.turnKey}")
+        handleAiPatch(pending.rawPatch, pending.turnKey, isLateRecovery = true)
+    }
+
+    // ---- TEST / DIAGNOSTIC HOOKS (for deterministic ADB verification) ----
+    fun getWatcherDiagnostics(): String {
+        val appliedCnt = synchronized(appliedPatchHashes) { appliedPatchHashes.size }
+        val pendingHash = pendingLatePatch?.contentHash?.take(8) ?: "none"
+        return "phase=$currentPhase busy=${busy.get()} repo=$activeRepo pullHops=$pullHopCount/$MAX_PULL_HOPS appliedHashes=$appliedCnt pendingLate=$pendingHash status=$currentStatus"
+    }
+
+    fun simulateSlowWarningForTest() {
+        mainHandler.post {
+            busy.set(true)
+            currentPhase = PipelinePhase.PHASE_A_GENERATING
+            handlePhaseASlowWarning(idleSec = 40, totalSec = 95, generating = false)
+        }
+    }
+
+    fun simulateLatePatchForTest(rawPatch: String, turnKey: String = "sim-turn") {
+        mainHandler.post {
+            busy.set(false)
+            currentPhase = PipelinePhase.ERROR
+            handleLatePatchArrival(rawPatch, turnKey)
+        }
     }
 
     private fun mergeOverlappingSpecs(rawSpecs: List<String>, maxCount: Int = 2): List<String> {
@@ -460,7 +646,7 @@ object PatchOrchestrator {
                     }
                 }
                 for (f in futures) {
-                    val list = try { f.get(10, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Throwable) { emptyList() }
+                    val list = try { f.get(10, TimeUnit.SECONDS) } catch (_: Throwable) { emptyList() }
                     rawSpecs.addAll(list)
                 }
             } finally {
@@ -477,51 +663,102 @@ object PatchOrchestrator {
             ""
         }
     }
+
     private fun handleAiStream(chars: Int) {
-        if (!busy.get()) return
+        if (!busy.get() || currentPhase == PipelinePhase.PHASE_B_APPLYING) return
+        currentPhase = PipelinePhase.PHASE_A_GENERATING
         val pct = (54 + (chars / 180).coerceAtMost(18)).coerceIn(54, 72)
-        setProgress(pct, "#00F5D4", "AI STREAMING (${chars}c)...")
+        setProgress(pct, "#00F5D4", "Generating patch (${chars}c)...", showBar = true)
     }
 
-    // ---- SILENT ===PULL=== HOP ----
+    // ---- SILENT ===PULL=== HOP (Resets Phase A Generation Heartbeat) ----
     private fun handleAiPull(specs: List<String>) {
         if (specs.isEmpty()) {
-            handleLoopError("EMPTY PULL", "AI emitted empty PULL block")
+            handleLoopError("PATCH_PARSE_ERROR", "AI emitted empty PULL block", keepPassive = true)
             return
         }
         pullHopCount++
+        Log.i(WATCH_TAG, "PULL_HOP hop=$pullHopCount/$MAX_PULL_HOPS specs=$specs")
         if (pullHopCount > MAX_PULL_HOPS) {
-            handleLoopError("PULL LIMIT", "Exceeded $MAX_PULL_HOPS silent PULL hops")
+            handleLoopError("AI_STALLED_NO_OUTPUT", "Exceeded $MAX_PULL_HOPS file-inspection PULL hops", keepPassive = true)
             return
         }
-        setProgress(58, "#A855F7", "SILENT PULL #$pullHopCount (${specs.size} specs)...")
-        flash("SILENT PULL #$pullHopCount", specs.joinToString(", ").take(60), "purple")
-        log("Silent PULL #$pullHopCount -> $specs")
+        currentPhase = PipelinePhase.PHASE_A_PULL
+        val firstFile = specs.firstOrNull()?.substringBefore(':')?.takeLast(24).orEmpty()
+        setProgress(58, "#A855F7", "Reading file $pullHopCount/$MAX_PULL_HOPS ($firstFile)...", showBar = true)
+        flash("READING FILE $pullHopCount/$MAX_PULL_HOPS", specs.joinToString(", ").take(60), "purple")
+        log("Silent PULL #$pullHopCount/$MAX_PULL_HOPS -> $specs")
 
         io.execute {
             try {
-                val slices = LocalRepoCache.localSliceSpecs(activeRepo, specs)?.also { log("RAM PULL hit (0 GAS)") } ?: DevHubClient.slice(activeRepo, specs, live = true)
-                val msg = "[DEV_HUB SLICE #$pullHopCount — 888znq/$activeRepo]\n$slices\n\nNow output ONLY the final fenced patch block ending with $TOK_END_PATCH."
+                val slices = LocalRepoCache.localSliceSpecs(activeRepo, specs)?.also { log("RAM PULL hit (0 GAS)") }
+                    ?: DevHubClient.slice(activeRepo, specs, live = true)
+                val nextRule = if (pullHopCount >= MAX_PULL_HOPS - 1) {
+                    "Now output ONLY the final fenced patch block ending with $TOK_END_PATCH."
+                } else {
+                    "If you still need exact lines from another file, emit another $TOK_PULL block; otherwise output ONLY the final fenced patch block ending with $TOK_END_PATCH."
+                }
+                val msg = "[DEV_HUB SLICE #$pullHopCount — 888znq/$activeRepo]\n$slices\n\n$nextRule"
                 mainHandler.post {
+                    currentPhase = PipelinePhase.PHASE_A_GENERATING
+                    setProgress(60, "#00F5D4", "Generating patch (after read $pullHopCount)...", showBar = true)
                     focusAiPaneAndInject(msg, "PATCH")
                 }
             } catch (e: Throwable) {
-                mainHandler.post { handleLoopError("PULL SLICE ERROR", e.message ?: "Slice failed") }
+                mainHandler.post { handleLoopError("APPLY_API_FAILED", "PULL SLICE ERROR: ${e.message ?: "Slice failed"}", keepPassive = false) }
             }
         }
     }
 
-    // ---- STEP 4 & 5: REVERSE-PATCH + SELF-REPAIR + RENDER DEPLOY + RELOAD ----
-    private fun handleAiPatch(rawPatch: String) {
-        val fpHash = rawPatch.hashCode()
-        if (fpHash == lastCapturedPatchHash) return
-        lastCapturedPatchHash = fpHash
+    // ---- SHA-256 IDEMPOTENCY HELPER ----
+    private fun computePatchHash(files: List<FilePatch>): String {
+        val normalized = files.joinToString("\n---FILE---\n") { fp ->
+            val cleanBody = fp.patchBody.replace("\r\n", "\n").replace("\r", "\n").trim()
+            "${fp.path.trim()}\n$cleanBody"
+        }
+        val payload = "$activeRepo|$normalized"
+        val digest = MessageDigest.getInstance("SHA-256").digest(payload.toByteArray(Charsets.UTF_8))
+        return digest.joinToString("") { "%02x".format(it) }
+    }
 
+    private fun markPatchApplied(contentHash: String) {
+        synchronized(appliedPatchHashes) {
+            inFlightPatchHashes.remove(contentHash)
+            appliedPatchHashes.add(contentHash)
+            while (appliedPatchHashes.size > MAX_APPLIED_HASH_HISTORY) {
+                val first = appliedPatchHashes.firstOrNull() ?: break
+                appliedPatchHashes.remove(first)
+            }
+        }
+        lastBatchPatchHash = contentHash
+    }
+
+    private fun clearInFlightHash(contentHash: String) {
+        synchronized(appliedPatchHashes) {
+            inFlightPatchHashes.remove(contentHash)
+        }
+    }
+
+    private fun <T> runPhaseBTimed(opName: String, block: () -> T): T {
+        val fut = applyNetIo.submit<T> { block() }
+        return try {
+            fut.get(PHASE_B_OP_TIMEOUT_MS, TimeUnit.MILLISECONDS)
+        } catch (e: TimeoutException) {
+            fut.cancel(true)
+            throw IllegalStateException("$opName timed out after ${PHASE_B_OP_TIMEOUT_MS / 1000}s")
+        } catch (e: java.util.concurrent.ExecutionException) {
+            throw (e.cause ?: e)
+        }
+    }
+
+    // ---- PHASE B: ISOLATED ATOMIC PATCH APPLY + SELF-REPAIR + RENDER DEPLOY ----
+    private fun handleAiPatch(rawPatch: String, turnKey: String = "active", isLateRecovery: Boolean = false) {
         val files = splitMultiFilePatch(rawPatch)
         if (files.isEmpty()) {
+            Log.w(WATCH_TAG, "PATCH_PARSE_ERROR turn=$turnKey len=${rawPatch.length}")
             triggerSelfRepair(
                 path = "(unknown)",
-                errCode = "MALFORMED_PATCH_BLOCK",
+                errCode = "PATCH_PARSE_ERROR",
                 errMsg = "Missing '==== FILE: relative/path ====' header or $TOK_SPLIT marker.",
                 actualSnippet = "",
                 lineStart = 0,
@@ -530,14 +767,43 @@ object PatchOrchestrator {
             return
         }
 
-        setProgress(76, "#A855F7", "REVERSE-PATCHING ${files.size} FILE(S)...")
-        flash("REVERSE-PATCHING", "Validating & committing ${files.size} file(s)...", "purple")
-        log("Captured patch for ${files.size} file(s): ${files.map { it.path }}")
-        updateHotCacheLoop("STEP 5: Reverse-patching ${files.size} file(s)", "")
+        val contentHash = computePatchHash(files)
+        val allowApply = synchronized(appliedPatchHashes) {
+            if (appliedPatchHashes.contains(contentHash) || inFlightPatchHashes.contains(contentHash)) {
+                false
+            } else {
+                inFlightPatchHashes.add(contentHash)
+                true
+            }
+        }
+        if (!allowApply) {
+            Log.i(WATCH_TAG, "IDEMPOTENCY_CHECK hash=${contentHash.take(12)} turn=$turnKey result=DUPLICATE_SKIP")
+            log("Duplicate patch skipped (SHA-256 ${contentHash.take(8)})")
+            flash("ALREADY APPLIED", "Skipped duplicate patch (${contentHash.take(6)})", "amber")
+            return
+        }
+
+        Log.i(WATCH_TAG, "IDEMPOTENCY_CHECK hash=${contentHash.take(12)} turn=$turnKey result=ALLOW")
+        Log.i(WATCH_TAG, "PHASE_B_START files=${files.map { it.path }} hash=${contentHash.take(12)} recovered=$isLateRecovery")
+
+        busy.set(true)
+        pendingLatePatch = null
+        currentPhase = PipelinePhase.PHASE_B_APPLYING
+        bridge?.stopWatching(keepPassive = false)
+
+        val labelPrefix = if (isLateRecovery) "Recovering" else "Applying"
+        setProgress(76, "#A855F7", "$labelPrefix patch (${files.size} file${if (files.size == 1) "" else "s"})...", showBar = true)
+        flash("APPLYING PATCH", "Committing ${files.size} file(s) to $activeRepo...", "purple")
+        log("Phase B started (${files.size} file, sha=${contentHash.take(8)}, recovered=$isLateRecovery): ${files.map { it.path }}")
+        updateHotCacheLoop("PHASE B: Applying ${files.size} file(s)", "")
 
         io.execute {
             val isFftbot = activeRepo.equals("FFTBOT", ignoreCase = true)
-            val preDeployFut = if (isFftbot) hotCacheIo.submit<Pair<String, Long>> { DevHubClient.fetchRenderIndexEtag() to DevHubClient.fetchRenderBootEpoch() } else null
+            val preDeployFut = if (isFftbot) {
+                hotCacheIo.submit<Pair<String, Long>> {
+                    DevHubClient.fetchRenderIndexEtag() to DevHubClient.fetchRenderBootEpoch()
+                }
+            } else null
             val touchedPublicOnly = files.all { it.path.startsWith("public/") }
 
             // BARE-METAL FAST PATH: Apply directly on live Render container (<1s for UI, background GitHub sync)
@@ -546,19 +812,24 @@ object PatchOrchestrator {
                 if (renderPatch.isNotBlank() && touchedPublicOnly) {
                     val tHot = System.currentTimeMillis()
                     val hot = try {
-                        DevHubClient.applyRenderDevPatch(renderPatch, autoPush = false)
+                        runPhaseBTimed("Render hot-apply") {
+                            DevHubClient.applyRenderDevPatch(renderPatch, autoPush = false)
+                        }
                     } catch (e: Throwable) {
                         JSONObject().put("ok", false).put("error", e.message ?: "net")
                     }
                     if (hot.optBoolean("ok", false)) {
                         val dt = System.currentTimeMillis() - tHot
+                        markPatchApplied(contentHash)
                         for (fp in files) LocalRepoCache.applyPatchToRam(activeRepo, fp.path, fp.patchBody)
+                        Log.i(WATCH_TAG, "PHASE_B_SUCCESS path=render-hot-apply hash=${contentHash.take(12)} ms=$dt")
                         mainHandler.post {
-                            setProgress(98, "#00F5D4", "HOT-APPLY LIVE (${dt}ms) -> RELOADING")
+                            setProgress(98, "#00F5D4", "Applying patch -> Reloading (${dt}ms)...", showBar = true)
                             topWebViewRef?.clearCache(true)
                             topWebViewRef?.loadUrl(DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis())
                             busy.set(false)
-                            setProgress(100, "#10B981", "PATCH LOOP COMPLETE (${dt}ms)")
+                            currentPhase = PipelinePhase.SUCCESS
+                            setProgress(100, "#10B981", "Success · Hot-apply live (${dt}ms)", showBar = true, autoHideMs = 5000L)
                             flash("LIVE HOT-APPLY (${dt}ms)", "Top pane reloaded · syncing GitHub in bg", "green")
                             log("PATCH LOOP COMPLETE (HOT-APPLY ${dt}ms): ${files.map { it.path }}")
                             updateHotCacheLoop("HOT-APPLY LIVE (${dt}ms)", "")
@@ -590,21 +861,25 @@ object PatchOrchestrator {
                 } else if (renderPatch.isNotBlank()) {
                     val tSrv = System.currentTimeMillis()
                     val srv = try {
-                        DevHubClient.applyRenderDevPatch(renderPatch, autoPush = true)
+                        runPhaseBTimed("Render direct commit+push") {
+                            DevHubClient.applyRenderDevPatch(renderPatch, autoPush = true)
+                        }
                     } catch (e: Throwable) {
                         JSONObject().put("ok", false).put("error", e.message ?: "net")
                     }
                     if (srv.optBoolean("ok", false) && srv.optString("stage") == "pushed") {
                         val dt = System.currentTimeMillis() - tSrv
                         val sha = srv.optString("sha").ifBlank { srv.optJSONObject("push")?.optString("sha").orEmpty() }
+                        markPatchApplied(contentHash)
                         for (fp in files) LocalRepoCache.applyPatchToRam(activeRepo, fp.path, fp.patchBody)
+                        Log.i(WATCH_TAG, "PHASE_B_SUCCESS path=render-direct-push sha=${sha.take(7)} hash=${contentHash.take(12)} ms=$dt")
                         log("Direct Render commit+push OK in ${dt}ms (${sha.take(7)})")
                         mainHandler.post {
-                            setProgress(84, "#10B981", "PUSHED ${sha.take(7)} (${dt}ms)")
+                            setProgress(84, "#10B981", "Pushed ${sha.take(7)} (${dt}ms) · Watching Render...", showBar = true)
                             flash("PUSHED VIA RENDER", "$activeRepo @ ${sha.take(7)} (${dt}ms)", "green")
                         }
                         val (beforeEtag, beforeBoot) = try {
-                            preDeployFut?.get(3, java.util.concurrent.TimeUnit.SECONDS) ?: ("" to 0L)
+                            preDeployFut?.get(3, TimeUnit.SECONDS) ?: ("" to 0L)
                         } catch (_: Throwable) { "" to 0L }
                         pollRenderDeployDirect(sha, beforeEtag, beforeBoot, false)
                         return@execute
@@ -613,28 +888,37 @@ object PatchOrchestrator {
                     }
                 }
             }
+
             val batch = mutableListOf<CommittedFile>()
             var lastSha = ""
 
             for ((idx, fp) in files.withIndex()) {
                 val resp = try {
-                    DevHubClient.applyCodePatch(
-                        repo = activeRepo,
-                        path = fp.path,
-                        patch = fp.patchBody,
-                        message = "Q APK auto-patch: ${fp.path}"
-                    )
+                    runPhaseBTimed("DEV_HUB apply (${fp.path})") {
+                        DevHubClient.applyCodePatch(
+                            repo = activeRepo,
+                            path = fp.path,
+                            patch = fp.patchBody,
+                            message = "Q APK auto-patch: ${fp.path}"
+                        )
+                    }
                 } catch (e: Throwable) {
-                    mainHandler.post { handleLoopError("PATCH HTTP ERROR", e.message ?: "POST failed") }
+                    clearInFlightHash(contentHash)
+                    Log.e(WATCH_TAG, "PHASE_B_ERROR code=APPLY_API_FAILED file=${fp.path} err=${e.message}")
+                    mainHandler.post {
+                        handleLoopError("APPLY_API_FAILED", "${fp.path}: ${e.message ?: "POST failed"}", keepPassive = false)
+                    }
                     return@execute
                 }
 
                 if (!resp.optBoolean("ok", false)) {
-                    val code = resp.optString("error_code", "PATCH_FAILED")
+                    clearInFlightHash(contentHash)
+                    val code = resp.optString("error_code", "PATCH_PARSE_ERROR")
                     val msg = resp.optString("error", "Patch validation failed")
                     val snippet = resp.optString("actual_snippet", "")
                     val lStart = resp.optInt("snippet_line_start", 0)
                     val lEnd = resp.optInt("snippet_line_end", 0)
+                    Log.w(WATCH_TAG, "PHASE_B_VALIDATION_ERR file=${fp.path} code=$code msg=$msg")
                     mainHandler.post {
                         triggerSelfRepair(fp.path, code, msg, snippet, lStart, lEnd)
                     }
@@ -650,23 +934,30 @@ object PatchOrchestrator {
                 log("Committed ${fp.path} (${commitSha.take(7)}) [${idx + 1}/${files.size}]")
             }
 
+            markPatchApplied(contentHash)
+            Log.i(WATCH_TAG, "PHASE_B_SUCCESS path=devhub sha=${lastSha.take(7)} hash=${contentHash.take(12)} files=${batch.size}")
+
             synchronized(lastCommitBatch) {
                 lastCommitBatch.clear()
                 lastCommitBatch.addAll(batch)
             }
 
             mainHandler.post {
-                setProgress(84, "#10B981", "COMMITTED ${lastSha.take(7)}")
+                setProgress(84, "#10B981", "Committed ${lastSha.take(7)} (${batch.size}f)", showBar = true)
                 flash("PATCHED & COMMITTED", "$activeRepo @ ${lastSha.take(7)} (${batch.size} file)", "green")
                 updateHotCacheLoop("COMMITTED $activeRepo @ ${lastSha.take(7)}", "")
             }
 
             if (isFftbot) {
-                val (beforeEtag, beforeBoot) = try { preDeployFut?.get(3, java.util.concurrent.TimeUnit.SECONDS) ?: ("" to 0L) } catch (_: Throwable) { "" to 0L }; pollRenderDeployDirect(lastSha, beforeEtag, beforeBoot, touchedPublicOnly)
+                val (beforeEtag, beforeBoot) = try {
+                    preDeployFut?.get(3, TimeUnit.SECONDS) ?: ("" to 0L)
+                } catch (_: Throwable) { "" to 0L }
+                pollRenderDeployDirect(lastSha, beforeEtag, beforeBoot, touchedPublicOnly)
             } else {
                 mainHandler.post {
                     busy.set(false)
-                    setProgress(100, "#10B981", "Q COMMITTED (${lastSha.take(7)})")
+                    currentPhase = PipelinePhase.SUCCESS
+                    setProgress(100, "#10B981", "Success · $activeRepo committed (${lastSha.take(7)})", showBar = true, autoHideMs = 5000L)
                     flash("Q PATCH COMPLETE", "Pushed ${lastSha.take(7)} to 888znq/Q", "green")
                 }
             }
@@ -686,13 +977,13 @@ object PatchOrchestrator {
         updateHotCacheLoop("SELF-REPAIR $repairAttempts/$MAX_REPAIR_RETRIES ($path)", "[$errCode] $errMsg")
 
         if (repairAttempts > MAX_REPAIR_RETRIES || fp == lastErrorFingerprint) {
-            handleLoopError("REPAIR STOPPED ($errCode)", errMsg)
+            handleLoopError("PATCH_PARSE_ERROR", "$errCode in $path: $errMsg", keepPassive = true)
             return
         }
         lastErrorFingerprint = fp
-        lastCapturedPatchHash = 0
+        currentPhase = PipelinePhase.PHASE_A_GENERATING
 
-        setProgress(74, "#F59E0B", "SELF-REPAIR $repairAttempts/$MAX_REPAIR_RETRIES...")
+        setProgress(74, "#F59E0B", "Self-repair $repairAttempts/$MAX_REPAIR_RETRIES ($path)...", showBar = true)
         flash("SELF-REPAIR $repairAttempts/$MAX_REPAIR_RETRIES", "$errCode in $path -> feeding real lines", "amber")
         log("Self-repair $repairAttempts/$MAX_REPAIR_RETRIES: [$errCode] $errMsg")
 
@@ -717,7 +1008,7 @@ object PatchOrchestrator {
     ) {
         val shortSha = committedSha.take(7)
         mainHandler.post {
-            setProgress(88, "#F59E0B", "WATCHING RENDER ($shortSha)...")
+            setProgress(88, "#F59E0B", "Applying patch · Watching Render ($shortSha)...", showBar = true)
             flash("RENDER DEPLOYING", "Direct ETag/Boot watch for $shortSha...", "amber")
         }
 
@@ -734,12 +1025,13 @@ object PatchOrchestrator {
 
             if (etagChanged || bootChanged) {
                 mainHandler.post {
-                    setProgress(97, "#00F5D4", "LIVE -> RELOADING FFTBOT...")
+                    setProgress(97, "#00F5D4", "Live -> Reloading FFTBOT...", showBar = true)
                     flash("DEPLOY LIVE · RELOADING", "Detected live switchover ($shortSha)", "cyan")
                     topWebViewRef?.clearCache(true)
                     topWebViewRef?.loadUrl(DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis())
                     busy.set(false)
-                    setProgress(100, "#10B981", "PATCH LOOP COMPLETE ($shortSha)")
+                    currentPhase = PipelinePhase.SUCCESS
+                    setProgress(100, "#10B981", "Success · Render live ($shortSha)", showBar = true, autoHideMs = 5000L)
                     updateHotCacheLoop("DEPLOYED & VERIFIED ($shortSha)", "")
                 }
                 refreshHotCacheOnce(force = true)
@@ -747,104 +1039,19 @@ object PatchOrchestrator {
             }
 
             val pct = (88 + (attempt / 5).coerceAtMost(7)).coerceAtMost(95)
-            mainHandler.post { setProgress(pct, "#F59E0B", "RENDER DEPLOYING (${attempt * 2}s)...") }
+            mainHandler.post { setProgress(pct, "#F59E0B", "Render deploying (${attempt * 2}s)...", showBar = true) }
         }
 
         mainHandler.post {
             busy.set(false)
-            setProgress(95, "#F59E0B", "RELOADING FFTBOT")
+            currentPhase = PipelinePhase.SUCCESS
+            setProgress(95, "#F59E0B", "Reloaded FFTBOT ($shortSha)", showBar = true, autoHideMs = 5000L)
             topWebViewRef?.clearCache(true)
             topWebViewRef?.loadUrl(DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis())
             flash("RELOADED FFTBOT", "Refreshed top pane after poll window", "amber")
         }
     }
-    private fun pollRenderDeployAndReload(committedSha: String) {
-        val shortSha = committedSha.take(7)
-        val startedMs = System.currentTimeMillis()
-        var sawBuilding = false
-        var triggeredManual = false
 
-        mainHandler.post {
-            setProgress(88, "#F59E0B", "RENDER REDEPLOYING ($shortSha)...")
-            flash("RENDER DEPLOYING", "Watching fftbot-8edi for $shortSha...", "amber")
-        }
-
-        for (attempt in 1..45) {
-            try { Thread.sleep(4000L) } catch (_: InterruptedException) { break }
-            val st = try {
-                DevHubClient.fetchDeployStatus()
-            } catch (e: Throwable) {
-                log("Deploy poll #$attempt err: ${e.message}")
-                continue
-            }
-
-            val apiOk = st.optBoolean("render_api_connected", false)
-            val state = st.optString("state", "unknown").lowercase()
-            val depCommit = st.optString("commit_id", "")
-            val depId = st.optString("deploy_id", "")
-            val isLive = st.optBoolean("live", false) || state == "live"
-            val shaMatched = shortSha.isNotBlank() && depCommit.startsWith(shortSha, ignoreCase = true)
-
-            log("Render poll #$attempt: api=$apiOk state=$state dep=${depId.take(10)} commit=${depCommit.take(7)} target=$shortSha")
-
-            if (state.contains("fail") || state == "canceled") {
-                mainHandler.post { handleLoopError("RENDER DEPLOY FAILED", "Render status: $state ($shortSha)") }
-                return
-            }
-
-            // If Render API is connected but auto-deploy didn't start within ~12s, trigger deploy automatically
-            if (apiOk && isLive && !shaMatched && !sawBuilding && !triggeredManual && attempt >= 3) {
-                triggeredManual = true
-                log("Render still on ${depCommit.take(7)} -> triggering Render deploy for $shortSha")
-                mainHandler.post {
-                    setProgress(89, "#F59E0B", "TRIGGERING RENDER DEPLOY...")
-                    flash("TRIGGERING RENDER", "Starting deploy for $shortSha...", "amber")
-                }
-                try {
-                    val tr = DevHubClient.triggerRenderDeploy(clearCache = false)
-                    log("Trigger deploy response: ok=${tr.optBoolean("ok")} http=${tr.optInt("http")}")
-                } catch (e: Throwable) {
-                    log("Trigger deploy error: ${e.message}")
-                }
-                continue
-            }
-
-            if (!isLive || state.contains("build") || state.contains("progress") || state == "created" || state == "queued") {
-                sawBuilding = true
-                val pct = (88 + (attempt / 3).coerceAtMost(6)).coerceAtMost(94)
-                mainHandler.post { setProgress(pct, "#F59E0B", "RENDER: ${state.uppercase()}...") }
-                continue
-            }
-
-            val elapsed = System.currentTimeMillis() - startedMs
-            val fallbackReady = (!apiOk && elapsed >= 28000L) || (apiOk && sawBuilding && isLive) || (apiOk && elapsed >= 45000L)
-            if (isLive && (shaMatched || fallbackReady)) {
-                mainHandler.post {
-                    setProgress(96, "#00F5D4", "DEPLOY LIVE -> RELOADING FFTBOT...")
-                    flash("DEPLOY LIVE · RELOADING", "Refreshing fftbot-8edi.onrender.com", "cyan")
-                    val reloadUrl = DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis()
-                    topWebViewRef?.clearCache(true)
-                    topWebViewRef?.loadUrl(reloadUrl)
-                }
-                try { Thread.sleep(1800L) } catch (_: InterruptedException) {}
-                refreshHotCacheOnce(force = true)
-                mainHandler.post {
-                    busy.set(false)
-                    setProgress(100, "#10B981", "PATCH LOOP COMPLETE ($shortSha)")
-                    flash("PATCH LOOP COMPLETE", "Render live & FFTBOT reloaded (100%)", "green")
-                    updateHotCacheLoop("DEPLOYED & VERIFIED ($shortSha)", "")
-                }
-                return
-            }
-        }
-
-        mainHandler.post {
-            busy.set(false)
-            setProgress(95, "#F59E0B", "DEPLOY POLL TIMEOUT - RELOADING")
-            topWebViewRef?.loadUrl(DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis())
-            flash("RELOADED FFTBOT", "Deploy poll timed out; refreshed top pane", "amber")
-        }
-    }
     private fun buildDevPatchPayload(files: List<FilePatch>): String {
         val sb = StringBuilder()
         for (fp in files) {
@@ -859,6 +1066,7 @@ object PatchOrchestrator {
         }
         return sb.toString().trim()
     }
+
     private fun splitMultiFilePatch(raw: String): List<FilePatch> {
         var clean = raw.replace("\r\n", "\n").replace("\r", "\n").trim()
         clean = clean.replace(Regex("^```[a-zA-Z0-9_-]*\\n"), "")
@@ -890,7 +1098,7 @@ object PatchOrchestrator {
             return
         }
         busy.set(true)
-        setProgress(50, "#F59E0B", "ROLLING BACK ${snapshot.size} FILE(S)...")
+        setProgress(50, "#F59E0B", "Rolling back ${snapshot.size} file(s)...", showBar = true)
         flash("ROLLBACK STARTED", "Restoring ${snapshot.size} file(s)...", "amber")
 
         io.execute {
@@ -906,9 +1114,14 @@ object PatchOrchestrator {
                     log("Rollback failed ${item.path}: ${e.message}")
                 }
             }
+            if (okCount > 0 && lastBatchPatchHash.isNotBlank()) {
+                synchronized(appliedPatchHashes) { appliedPatchHashes.remove(lastBatchPatchHash) }
+                lastBatchPatchHash = ""
+            }
             mainHandler.post {
                 busy.set(false)
-                setProgress(100, "#10B981", "ROLLED BACK $okCount/${snapshot.size}")
+                currentPhase = PipelinePhase.IDLE
+                setProgress(100, "#10B981", "Rolled back $okCount/${snapshot.size}", showBar = true, autoHideMs = 4000L)
                 flash("ROLLBACK DONE", "Restored $okCount/${snapshot.size} file(s)", "green")
             }
         }
@@ -958,29 +1171,75 @@ object PatchOrchestrator {
         btn.setTextColor(Color.parseColor(txtHex))
     }
 
-    private fun setProgress(pct: Int, hexColor: String, statusLabel: String) {
+    private fun hideStatusBar() {
+        statusAutoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        loopStatusBarRef?.visibility = View.GONE
+        btnApplyLateRef?.visibility = View.GONE
+    }
+
+    private fun setProgress(
+        pct: Int,
+        hexColor: String,
+        statusLabel: String,
+        showBar: Boolean = false,
+        showApplyBtn: Boolean = false,
+        autoHideMs: Long = 0L
+    ) {
         currentPct = pct.coerceIn(0, 100)
         currentStatus = statusLabel
-        val fill = loopFillRef ?: return
-        val parent = fill.parent as? View ?: return
-        fill.setBackgroundColor(Color.parseColor(hexColor))
-        parent.post {
-            val w = parent.width
-            if (w > 0) {
-                val lp = fill.layoutParams
-                lp.width = (w * currentPct) / 100
-                fill.layoutParams = lp
+        val fill = loopFillRef
+        val parent = fill?.parent as? View
+        if (fill != null && parent != null) {
+            fill.setBackgroundColor(Color.parseColor(hexColor))
+            parent.post {
+                val w = parent.width
+                if (w > 0) {
+                    val lp = fill.layoutParams
+                    lp.width = (w * currentPct) / 100
+                    fill.layoutParams = lp
+                }
+            }
+        }
+
+        val bar = loopStatusBarRef
+        val txt = loopStatusTextRef
+        val applyBtn = btnApplyLateRef
+        val dismissBtn = btnDismissStatusRef
+        if (bar != null && txt != null) {
+            statusAutoHideRunnable?.let { mainHandler.removeCallbacks(it) }
+            if (!showBar) {
+                bar.visibility = View.GONE
+            } else {
+                bar.visibility = View.VISIBLE
+                txt.text = statusLabel
+                txt.setTextColor(Color.parseColor(hexColor))
+                applyBtn?.visibility = if (showApplyBtn) View.VISIBLE else View.GONE
+                val terminalOrRecover = showApplyBtn || currentPhase == PipelinePhase.ERROR || currentPhase == PipelinePhase.SUCCESS
+                dismissBtn?.visibility = if (terminalOrRecover) View.VISIBLE else View.GONE
+                if (autoHideMs > 0L && !showApplyBtn) {
+                    val hide = Runnable {
+                        if (pendingLatePatch == null && !busy.get()) {
+                            bar.visibility = View.GONE
+                        }
+                    }
+                    statusAutoHideRunnable = hide
+                    mainHandler.postDelayed(hide, autoHideMs)
+                }
             }
         }
     }
 
-    private fun handleLoopError(title: String, msg: String) {
+    private fun handleLoopError(errorCode: String, msg: String, keepPassive: Boolean = false) {
         busy.set(false)
-        bridge?.stopWatching()
-        setProgress(100, "#F43F5E", "ERR: ${title.take(28)}")
-        flash(title, msg.take(85), "red")
-        log("ERROR [$title]: $msg")
-        updateHotCacheLoop("ERROR: $title", msg)
+        currentPhase = PipelinePhase.ERROR
+        bridge?.stopWatching(keepPassive = keepPassive)
+        val hasLate = pendingLatePatch != null
+        val label = "ERR: $errorCode" + if (keepPassive) " · passive watch on" else ""
+        setProgress(100, "#F43F5E", label, showBar = true, showApplyBtn = hasLate)
+        flash(errorCode, msg.take(85), "red")
+        log("ERROR [$errorCode]: $msg")
+        Log.e(WATCH_TAG, "HARD_ERROR code=$errorCode keepPassive=$keepPassive msg=$msg")
+        updateHotCacheLoop("ERROR: $errorCode", msg)
     }
 
     private fun updateHotCacheLoop(state: String, err: String) {
@@ -1006,8 +1265,14 @@ object PatchOrchestrator {
         val act = activityRef ?: return
         val otherRepo = if (activeRepo == "FFTBOT") "Q" else "FFTBOT"
         val trail = synchronized(logs) { logs.takeLast(14).joinToString("\n") }
+        val pending = pendingLatePatch
+        val firstItem = if (pending != null) {
+            "Apply Detected Late Patch (${pending.filePaths.size}f · ${pending.contentHash.take(6)})"
+        } else {
+            "Capture & Apply Last AI Patch Now"
+        }
         val items = arrayOf(
-            "Capture & Apply Last AI Patch Now",
+            firstItem,
             "Switch Target Repo -> $otherRepo (now: $activeRepo)",
             "Sync FFTBOT Hot Cache Now",
             "Mark Session READY (Cyan \u25B2)",
@@ -1021,18 +1286,23 @@ object PatchOrchestrator {
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> {
-                        lastCapturedPatchHash = 0
-                        busy.set(true)
-                        flash("CAPTURING PATCH", "Reading latest AI reply on page...", "purple")
-                        bridge?.captureLatestFromPage()
+                        if (pending != null) {
+                            applyPendingLatePatch()
+                        } else {
+                            busy.set(true)
+                            flash("CAPTURING PATCH", "Reading latest AI reply on page...", "purple")
+                            bridge?.captureLatestFromPage()
+                        }
                     }
                     1 -> {
                         activeRepo = otherRepo
                         act.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
                             .edit().putString(KEY_ACTIVE_REPO, activeRepo).apply()
                         sessionReady = false
+                        pendingLatePatch = null
+                        currentPhase = PipelinePhase.IDLE
                         syncPayloadVisual()
-                        setProgress(0, "#00F5D4", "REPO: $activeRepo · TAP RED \u25B2")
+                        setProgress(0, "#00F5D4", "REPO: $activeRepo · TAP RED \u25B2", showBar = false)
                         LocalRepoCache.prewarm(activeRepo) { log(it) }
                         flash("REPO -> $activeRepo", "Tap Red \u25B2 to init $activeRepo", "cyan")
                     }
@@ -1043,8 +1313,9 @@ object PatchOrchestrator {
                     3 -> {
                         busy.set(false)
                         sessionReady = true
+                        currentPhase = PipelinePhase.IDLE
                         syncPayloadVisual()
-                        setProgress(30, "#10B981", "$activeRepo ARMED (MANUAL)")
+                        setProgress(30, "#10B981", "$activeRepo ARMED (MANUAL)", showBar = true, autoHideMs = 2500L)
                         flash("CYAN \u25B2 ARMED", "Ready to inject 3-in-1 payload", "green")
                     }
                     4 -> rollbackLastBatch()
@@ -1054,11 +1325,13 @@ object PatchOrchestrator {
                         flash("RELOADING FFTBOT", DevHubClient.FFTBOT_RENDER_URL, "cyan")
                     }
                     6 -> {
-                        bridge?.stopWatching()
+                        bridge?.stopWatching(keepPassive = false)
                         busy.set(false)
                         sessionReady = false
+                        pendingLatePatch = null
+                        currentPhase = PipelinePhase.IDLE
                         syncPayloadVisual()
-                        setProgress(0, "#00F5D4", "RESET · TAP RED \u25B2")
+                        setProgress(0, "#00F5D4", "RESET · TAP RED \u25B2", showBar = false)
                         flash("LOOP RESET", "Gate reset to Red \u25B2", "amber")
                     }
                     7 -> {

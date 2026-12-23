@@ -154,11 +154,70 @@ class AiWebBridge(
                 return null;
               }
 
+              function deepQueryAll(sel, root){
+                var out = [];
+                var stack = [root || document];
+                while(stack.length){
+                  var cur = stack.pop();
+                  if(!cur) continue;
+                  try {
+                    var hit = cur.querySelectorAll(sel);
+                    for(var i=0;i<hit.length;i++) out.push(hit[i]);
+                  } catch(_) {}
+                  try {
+                    var all = cur.querySelectorAll('*');
+                    for(var j=0;j<all.length;j++){
+                      if(all[j].shadowRoot) stack.push(all[j].shadowRoot);
+                    }
+                  } catch(_) {}
+                }
+                return out;
+              }
+
+              function deepText(el){
+                if(!el) return '';
+                var t = (el.innerText || '').trim();
+                if(t) return t;
+                var parts = [];
+                (function walk(node){
+                  if(!node) return;
+                  if(node.nodeType === 3){
+                    var v = (node.nodeValue || '').trim();
+                    if(v) parts.push(v);
+                    return;
+                  }
+                  if(node.tagName === 'SCRIPT' || node.tagName === 'STYLE') return;
+                  if(node.shadowRoot) walk(node.shadowRoot);
+                  var ch = node.childNodes || [];
+                  for(var i=0;i<ch.length;i++) walk(ch[i]);
+                })(el);
+                return parts.join('\n').trim();
+              }
+
+              function isUserPromptNode(el, txt){
+                if(!el) return true;
+                try {
+                  if(el.closest && el.closest('user-query, .user-query, .user-query-container, [data-test-id*="user"], [data-message-author-role="user"], .query-content, form, [contenteditable="true"]')) return true;
+                } catch(_) {}
+                if(txt && (txt.indexOf('SESSION INIT - Repo:') >= 0 || txt.indexOf('=== PATCH CONTRACT') >= 0 || txt.indexOf('Reply ONLY with:') >= 0)) return true;
+                return false;
+              }
+
               function getAssistantNodes(){
                 var host = (location.hostname || '').toLowerCase();
                 var sels = [];
                 if(host.indexOf('gemini') >= 0){
-                  sels = ['model-response', 'message-content', '.response-container-content', '.model-response-text'];
+                  sels = [
+                    'model-response',
+                    'message-content',
+                    '.response-container-content',
+                    '.model-response-text',
+                    'structured-content-container',
+                    '.markdown-main-panel',
+                    'response-container',
+                    '[data-response-id]',
+                    '[data-message-author-role="model"]'
+                  ];
                 } else if(host.indexOf('claude') >= 0){
                   sels = ['div[data-is-streaming]', '.font-claude-response', '.font-claude-message', '[data-testid="chat-message-content"]'];
                 } else if(host.indexOf('chatgpt') >= 0 || host.indexOf('openai') >= 0){
@@ -167,10 +226,29 @@ class AiWebBridge(
                   sels = ['model-response', '[data-message-author-role="assistant"]', '.font-claude-response', 'article'];
                 }
                 for(var i=0;i<sels.length;i++){
-                  var list = document.querySelectorAll(sels[i]);
-                  if(list && list.length) return Array.prototype.slice.call(list);
+                  var list = deepQueryAll(sels[i], document);
+                  if(!list.length) continue;
+                  var valid = [];
+                  for(var k=0;k<list.length;k++){
+                    var txt = deepText(list[k]);
+                    if(txt && !isUserPromptNode(list[k], txt)) valid.push(list[k]);
+                  }
+                  if(valid.length) return valid;
                 }
-                return [];
+                // Toolbar fallback: locate assistant response container above Thumbs-Up / Redo actions
+                var actBtns = deepQueryAll('button[aria-label*="Good response" i], button[aria-label*="Thumbs up" i], button[aria-label*="Helpful" i], button[aria-label*="Redo" i], button[aria-label*="Regenerate" i]', document);
+                var fb = [];
+                for(var b=0;b<actBtns.length;b++){
+                  var p = actBtns[b].parentElement;
+                  for(var depth=0; p && depth<7; depth++, p=p.parentElement){
+                    var pt = deepText(p);
+                    if(pt.length >= 4 && !isUserPromptNode(p, pt) && !p.querySelector('user-query, [contenteditable="true"]')){
+                      if(fb.indexOf(p) < 0) fb.push(p);
+                      break;
+                    }
+                  }
+                }
+                return fb;
               }
 
               function isGenerating(){
@@ -189,9 +267,9 @@ class AiWebBridge(
               }
 
               function extractBestPatch(node){
-                var raw = (node && node.innerText) ? node.innerText : '';
+                var raw = deepText(node);
                 if(raw.indexOf(TOK_SPLIT) < 0) return '';
-                var codes = node.querySelectorAll('pre code, pre');
+                var codes = deepQueryAll('pre code, pre', node);
                 var picked = [];
                 for(var i=0;i<codes.length;i++){
                   var t = (codes[i].textContent || '').trim();
@@ -324,6 +402,7 @@ class AiWebBridge(
                 var lastLen = 0;
                 var stableTicks = 0;
                 var loggedFirstChunk = false;
+                var loggedDomDiag = false;
                 var done = false;
 
                 window.__Q_AI_POLL = setInterval(function(){
@@ -337,9 +416,16 @@ class AiWebBridge(
                   }
 
                   var nodes = getAssistantNodes();
-                  if(!nodes.length) return;
+                  if(!nodes.length){
+                    if(!loggedDomDiag && elapsed > 8000){
+                      loggedDomDiag = true;
+                      var tail = deepText(document.body).slice(-160).replace(/\s+/g, ' ');
+                      if(window.QAiBridge) window.QAiBridge.onDebug('DOM diag (8s, 0 nodes) url=' + location.href + ' tail=' + tail);
+                    }
+                    return;
+                  }
                   var latest = nodes[nodes.length - 1];
-                  var txt = (latest.innerText || '').trim();
+                  var txt = deepText(latest);
                   if(!txt) return;
                   if(nodes.length <= baseCount && txt === baseLastText) return;
 

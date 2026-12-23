@@ -128,7 +128,7 @@ object PatchOrchestrator {
         sessionReady = false
         syncPayloadVisual()
         setProgress(0, "#00F5D4", "IDLE · TAP RED \u25B2 ($activeRepo)")
-        log("DEV_HUB v4.0 armed (repo=$activeRepo)")
+        log("DEV_HUB v4.1 armed (repo=$activeRepo)")
         startHotCacheAutoSync()
         LocalRepoCache.prewarm(activeRepo) { log(it) }
     }
@@ -219,30 +219,11 @@ object PatchOrchestrator {
                     }
                 }
 
-                val initPrompt = buildString {
-                    append("DEV_HUB v4.0 SESSION INIT - Repo: 888znq/").append(repo).append(" (branch: main)\n")
-                    append("Live FFTBOT App: ").append(DevHubClient.FFTBOT_RENDER_URL).append("\n\n")
-                    append("=== LIVE DEV_HUB URLS (OPEN/FETCH THESE NOW) ===\n")
-                    append("- Skill Contract : ").append(u).append("?action=skill\n")
-                    append("- Repo Map (").append(repo).append(") : ").append(u).append("?action=map&repo=").append(repo).append("\n")
-                    append("- Grep Repo      : ").append(u).append("?action=grep&repo=").append(repo).append("&q=SEARCH_TERM\n")
-                    append("- Exact Slice    : ").append(u).append("?action=slice&repo=").append(repo).append("&specs=path:start-end&live=1\n")
-                    append("- Today HotCache : ").append(u).append("?action=hotcache&scope=today\n")
-                    append("- Trade History  : ").append(u).append("?action=hotcache&scope=history\n")
-                    append("- Render Status  : ").append(u).append("?action=deploy_status\n\n")
-                    append("=== PHASE 1 INSTRUCTION (RUN NOW) ===\n")
-                    append("1. Inspect the Repo Map URL and Today HotCache URL above (or use the synced context below).\n")
-                    append("2. Do NOT edit code or write patches yet.\n")
-                    append("3. Reply ONLY with: READY (").append(repo).append(")\n")
-                    if (serverPack.isNotBlank()) {
-                        append("\n=== SYNCED CONTEXT SNAPSHOT ===\n")
-                        append(serverPack)
-                    }
-                }
+                val initPrompt = serverPack.trim()
 
                 mainHandler.post {
                     setProgress(22, "#00F5D4", "INJECTING 1ST PROMPT...")
-                    log("Injecting Step 1 init with live URLs (${initPrompt.length} chars) into AI pane")
+                    log("Injecting Step 1 v4.1 init (${initPrompt.length} chars) into AI pane")
                     focusAiPaneAndInject(initPrompt, "READY")
                 }
             } catch (e: Throwable) {
@@ -1036,7 +1017,7 @@ object PatchOrchestrator {
             "View Patch Loop Logs"
         )
         AlertDialog.Builder(act)
-            .setTitle("DEV_HUB v4.0 | $activeRepo ($currentPct%)")
+            .setTitle("DEV_HUB v4.1 | $activeRepo ($currentPct%)")
             .setItems(items) { _, which ->
                 when (which) {
                     0 -> {

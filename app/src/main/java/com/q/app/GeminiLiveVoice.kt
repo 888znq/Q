@@ -77,7 +77,7 @@ class GeminiLiveVoice(
 
     fun isActive(): Boolean = running.get()
 
-        fun start() {
+    fun start() {
         if (!running.compareAndSet(false, true)) return
         setupDone.set(false)
         playingNow.set(false)
@@ -85,12 +85,9 @@ class GeminiLiveVoice(
         lastPlayWriteDoneMs.set(0L)
         playQueue.clear()
 
-        HotCacheStore.ensureLoaded(context)
-        HotCacheStore.syncAllAsync(context, forceRepo = false)
-
         postUi {
             onStateChanged(true)
-            onStatus("FFTBOT G4 LIVE", "Loading Hardcore Rules + Unified Hot Cache...", "purple")
+            onStatus("FFTBOT G4 LIVE", "Loading 12 Hardcore Rules + Hot Cache...", "purple")
         }
 
         val req = Request.Builder().url(WS_BASE + Uri.encode(apiKey.trim())).build()
@@ -234,76 +231,18 @@ class GeminiLiveVoice(
                 .put("properties", JSONObject())
             )
 
-                val getHotCacheDecl = JSONObject()
+        val getHotCacheDecl = JSONObject()
             .put("name", "get_hot_cache")
-            .put("description", "Fetch Unified FFTBOT Hot Cache: today's trading stats & individual trades since 00:00 IST, older history, patching loop errors, repository sync status/manifest, or synced repo code.")
+            .put("description", "Fetch FFTBOT Hot Cache: today's live trades since 00:00 IST, older history, or latest patching loop errors.")
             .put("parameters", JSONObject()
                 .put("type", "OBJECT")
                 .put("properties", JSONObject()
                     .put("scope", JSONObject()
                         .put("type", "STRING")
-                        .put("description", "One of: today, history, patch_loop, repo_status, repo_code, all")
+                        .put("description", "One of: today, history, patch_loop, all")
                     )
                 )
                 .put("required", JSONArray().put("scope"))
-            )
-
-        val getRepoFileDecl = JSONObject()
-            .put("name", "get_repo_file")
-            .put("description", "Read any synchronized FFTBOT repository source file instantaneously from RAM Hot Cache with line numbers.")
-            .put("parameters", JSONObject()
-                .put("type", "OBJECT")
-                .put("properties", JSONObject()
-                    .put("path", JSONObject()
-                        .put("type", "STRING")
-                        .put("description", "Repository-relative file path (e.g., server.js, src/http-routes.js, public/index.html).")
-                    )
-                    .put("start_line", JSONObject()
-                        .put("type", "INTEGER")
-                        .put("description", "Optional 1-based start line (default 1).")
-                    )
-                    .put("end_line", JSONObject()
-                        .put("type", "INTEGER")
-                        .put("description", "Optional 1-based end line (0 for full file up to safe limit).")
-                    )
-                )
-                .put("required", JSONArray().put("path"))
-            )
-
-        val searchRepoCodeDecl = JSONObject()
-            .put("name", "search_repo_code")
-            .put("description", "Search across all synchronized FFTBOT repository source files in RAM Hot Cache for symbols, functions, routes, or config keys.")
-            .put("parameters", JSONObject()
-                .put("type", "OBJECT")
-                .put("properties", JSONObject()
-                    .put("query", JSONObject()
-                        .put("type", "STRING")
-                        .put("description", "Case-insensitive text or identifier to search across FFTBOT source code.")
-                    )
-                    .put("max_results", JSONObject()
-                        .put("type", "INTEGER")
-                        .put("description", "Optional maximum matches to return (default 25).")
-                    )
-                )
-                .put("required", JSONArray().put("query"))
-            )
-
-        val syncHotCacheDecl = JSONObject()
-            .put("name", "sync_hot_cache")
-            .put("description", "Trigger an immediate live synchronization of FFTBOT repository source code and/or trading history into Unified Hot Cache.")
-            .put("parameters", JSONObject()
-                .put("type", "OBJECT")
-                .put("properties", JSONObject()
-                    .put("target", JSONObject()
-                        .put("type", "STRING")
-                        .put("description", "One of: repo, trades, all")
-                    )
-                    .put("force", JSONObject()
-                        .put("type", "BOOLEAN")
-                        .put("description", "Set true to force full repo re-download even if commit SHA matches.")
-                    )
-                )
-                .put("required", JSONArray().put("target"))
             )
 
         val addHardcoreRuleDecl = JSONObject()
@@ -339,36 +278,33 @@ class GeminiLiveVoice(
             .put("systemInstruction", JSONObject()
                 .put("parts", JSONArray().put(JSONObject().put("text", sysPrompt)))
             )
-                        .put("tools", JSONArray()
-                        .put(JSONObject().put("functionDeclarations", JSONArray()
-                            .put(setPromptDecl)
-                            .put(getPromptDecl)
-                            .put(clickPayloadDecl)
-                            .put(getHotCacheDecl)
-                            .put(getRepoFileDecl)
-                            .put(searchRepoCodeDecl)
-                            .put(syncHotCacheDecl)
-                            .put(addHardcoreRuleDecl)
-                        ))
-                    )
+            .put("tools", JSONArray()
+                .put(JSONObject().put("functionDeclarations", JSONArray()
+                    .put(setPromptDecl)
+                    .put(getPromptDecl)
+                    .put(clickPayloadDecl)
+                    .put(getHotCacheDecl)
+                    .put(addHardcoreRuleDecl)
+                ))
+            )
 
-                val payload = JSONObject().put("setup", setup).toString()
-                Log.d(TAG, "Sent setup with FFTBOT Hardcore Rules + Unified Hot Cache (${payload.length} chars)")
-                webSocket.send(payload)
+        val payload = JSONObject().put("setup", setup).toString()
+        Log.d(TAG, "Sent setup with 12 FFTBOT Hardcore Rules + Hot Cache (${payload.length} chars)")
+        webSocket.send(payload)
+    }
+
+    private fun handleServerJson(raw: String) {
+        if (!running.get()) return
+        val json = try { JSONObject(raw) } catch (_: Throwable) { return }
+
+        if (json.has("setupComplete")) {
+            Log.d(TAG, "setupComplete received - FFTBOT Hardcore Rules armed")
+            if (setupDone.compareAndSet(false, true)) {
+                startAudioPipeline()
+                postUi { onStatus("FFTBOT LIVE", "12 Hardcore Rules (Hindi) + Hot Cache active", "green") }
             }
-
-            private fun handleServerJson(raw: String) {
-                if (!running.get()) return
-                val json = try { JSONObject(raw) } catch (_: Throwable) { return }
-
-                if (json.has("setupComplete")) {
-                    Log.d(TAG, "setupComplete received - FFTBOT Hardcore Rules + Unified Hot Cache armed")
-                    if (setupDone.compareAndSet(false, true)) {
-                        startAudioPipeline()
-                        postUi { onStatus("FFTBOT LIVE", "Hardcore Rules + Unified Repo & Trade Cache active", "green") }
-                    }
-                    return
-                }
+            return
+        }
 
         val toolCall = json.optJSONObject("toolCall")
         if (toolCall != null) {
@@ -420,54 +356,11 @@ class GeminiLiveVoice(
                                     .put("response", JSONObject().put("result", "clicked").put("prompt", cur))
                                 )
                             }
-                                                        "get_hot_cache" -> {
+                            "get_hot_cache" -> {
                                 val scope = args.optString("scope", "today")
                                 val data = HotCacheStore.queryScope(context, scope)
                                 postUi {
-                                    onStatus("FFTBOT HOT CACHE", "Loaded $scope snapshot", "cyan")
-                                }
-                                responses.put(JSONObject()
-                                    .put("id", id)
-                                    .put("name", name)
-                                    .put("response", data)
-                                )
-                            }
-                            "get_repo_file" -> {
-                                val path = args.optString("path", "")
-                                val startLine = args.optInt("start_line", 1)
-                                val endLine = args.optInt("end_line", 0)
-                                val data = HotCacheStore.getRepoFile(context, path, startLine, endLine)
-                                postUi {
-                                    onStatus("FFTBOT REPO CACHE", "Read $path", "cyan")
-                                }
-                                responses.put(JSONObject()
-                                    .put("id", id)
-                                    .put("name", name)
-                                    .put("response", data)
-                                )
-                            }
-                            "search_repo_code" -> {
-                                val query = args.optString("query", "")
-                                val maxRes = args.optInt("max_results", 25)
-                                val data = HotCacheStore.searchRepoCode(context, query, maxRes)
-                                postUi {
-                                    onStatus("FFTBOT REPO SEARCH", "Matched '$query'", "cyan")
-                                }
-                                responses.put(JSONObject()
-                                    .put("id", id)
-                                    .put("name", name)
-                                    .put("response", data)
-                                )
-                            }
-                            "sync_hot_cache" -> {
-                                val target = args.optString("target", "all")
-                                val force = args.optBoolean("force", false)
-                                postUi {
-                                    onStatus("FFTBOT SYNC", "Syncing $target Hot Cache...", "purple")
-                                }
-                                val data = HotCacheStore.syncAllNow(context, target, force)
-                                postUi {
-                                    onStatus("FFTBOT SYNCED", "Hot Cache ($target) updated", "green")
+                                    onStatus("FFTBOT HOT CACHE", "Synced $scope snapshot", "cyan")
                                 }
                                 responses.put(JSONObject()
                                     .put("id", id)

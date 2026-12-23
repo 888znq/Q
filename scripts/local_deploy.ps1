@@ -3,15 +3,18 @@ $ErrorActionPreference = "Stop"
 $QDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $QDir
 
-# versionCode is set by app/build.gradle.kts (minutes since epoch); this value is for labels.
-$nextVc = [int][math]::Floor([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() / 60)
+$dump = cmd /c "adb shell dumpsys package com.q.app 2>nul"
+$match = $dump | Select-String -Pattern "versionCode=(\d+)" | Select-Object -First 1
+$curVc = if ($match) { [int]$match.Matches[0].Groups[1].Value } else { 9054 }
+$nextVc = $curVc + 1
 $verName = "local.$nextVc"
 
 Write-Host "=== Building Q $verName (verCode=$nextVc) ===" -ForegroundColor Cyan
 $gradleArgs = @(
     "assembleRelease",
     "-x", "lintVitalAnalyzeRelease",
-        "-PverName=$verName",
+    "-PverCode=$nextVc",
+    "-PverName=$verName",
     "-Dorg.gradle.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8",
     "-Dorg.gradle.parallel=false",
     "-Dorg.gradle.workers.max=2",

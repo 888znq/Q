@@ -5,9 +5,8 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val verCode = (System.currentTimeMillis() / 60_000L).toInt()
-val gitSha = (System.getenv("GITHUB_SHA") ?: "local").take(7)
-val verName = ((project.findProperty("verName") as String?) ?: "2.0.0-fastvoice") + "+" + gitSha
+val verCode = (project.findProperty("verCode") as String?)?.toIntOrNull() ?: 2
+val verName = (project.findProperty("verName") as String?) ?: "2.0.0-fastvoice"
 
 val localProps = Properties().apply {
     val f = rootProject.file("local.properties")

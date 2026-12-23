@@ -8,8 +8,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 object LocalRepoCache {
     private const val TAG = "LocalRepoCache"
     private const val RAW_GH_OWNER = "888znq"
-        private const val INIT_TTL_MS = 180_000L
-    private const val MAX_PULL_CHARS = 60_000
+    private const val INIT_TTL_MS = 180_000L
 
     private val bgPool = Executors.newFixedThreadPool(6)
     private val hydrating = AtomicBoolean(false)
@@ -185,26 +184,21 @@ object LocalRepoCache {
         if (!cachedRepo.equals(repo, ignoreCase = true) || files.isEmpty()) return null
         val specRe = Regex("""^(.+):(\d+)-(\d+)$""")
         val sb = StringBuilder()
-                for (sp in specs) {
-            val spec = sp.trim()
-            val m = specRe.matchEntire(spec) // null = bare path = whole file
-            val path = (m?.groupValues?.get(1) ?: spec).trim().removePrefix("/")
+        for (sp in specs) {
+            val m = specRe.matchEntire(sp.trim()) ?: return null
+            val path = m.groupValues[1].trim().removePrefix("/")
             val lines = files[path] ?: return null
             val total = lines.size
-                        if (total == 0) continue
-            val lo = (m?.groupValues?.get(2)?.toIntOrNull() ?: 1).coerceIn(1, total)
-            val hi = (m?.groupValues?.get(3)?.toIntOrNull() ?: total).coerceIn(lo, total)
+            if (total == 0) continue
+            val lo = (m.groupValues[2].toIntOrNull() ?: 1).coerceIn(1, total)
+            val hi = (m.groupValues[3].toIntOrNull() ?: lo).coerceIn(lo, total)
             sb.append("==== SLICE: ").append(path)
                 .append(" (L").append(lo).append("-L").append(hi)
                 .append(" / ").append(total).append("L, ram-cache) ====\n")
             sb.append(lines.subList(lo - 1, hi).joinToString("\n")).append("\n\n")
-                }
-            val out = sb.toString().trim()
-            if (out.length <= MAX_PULL_CHARS) return out.ifBlank { null }
-            // Cut on a line boundary and say so, so the AI never treats a partial file as complete.
-            val cut = out.take(MAX_PULL_CHARS).substringBeforeLast('\n')
-            return "$cut\n==== TRUNCATED: request the remaining lines as path:start-end ===="
         }
+        return sb.toString().trim().take(8500).ifBlank { null }
+    }
 
     fun isHydrated(repo: String): Boolean = cachedRepo.equals(repo, ignoreCase = true) && files.isNotEmpty()
 

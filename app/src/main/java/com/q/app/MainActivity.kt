@@ -80,10 +80,8 @@ class MainActivity : Activity() {
 
     private lateinit var topWebView: WebView
     private lateinit var claudePane: QMiniClaudePane
-    private lateinit var btnPaneToggle: TextView
     private lateinit var topStatusPill: TextView
     private lateinit var loopFill: View
-    private lateinit var btnMic: TextView
 
     private lateinit var flashLayer: FrameLayout
     private lateinit var flashBox: LinearLayout
@@ -130,9 +128,13 @@ class MainActivity : Activity() {
         root.addView(topWebView)
 
         // 1B. Hidden Q Mini Claude Sonnet Pane (INVISIBLE by default so Sonnet stays alive in background)
-        claudePane = QMiniClaudePane(this, dp) { visible ->
-            syncPaneToggleBtn(visible)
-        }
+        claudePane = QMiniClaudePane(
+            activity = this,
+            dp = dp,
+            onVisibilityChanged = { visible -> syncPaneToggleBtn(visible) },
+            onToggleMic = { toggleGeminiVoice() },
+            onOpenMenu = { showQuickMenuDialog() }
+        )
         root.addView(claudePane.rootView)
 
         // 2. Hidden compatibility strip for PatchOrchestrator (visualized by 4-Edge Perimeter instead)
@@ -167,6 +169,10 @@ class MainActivity : Activity() {
                 marginEnd = px(10)
             }
             setOnClickListener { showTopUrlDialog() }
+            setOnLongClickListener {
+                showQuickMenuDialog()
+                true
+            }
         }
         root.addView(topStatusPill)
 
@@ -181,49 +187,7 @@ class MainActivity : Activity() {
             }.start()
         }
 
-                // 5. Docked Bottom-Bar Controls (AI/Bot Toggle + Gemini 4 Live Mic, aligned inside both panes' bottom bar)
-        val dockIconSize = px(32)
-        btnPaneToggle = TextView(this).apply {
-            text = ""
-            contentDescription = "Switch to AI Pane"
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dockIconSize, dockIconSize).apply {
-                marginEnd = px(6)
-            }
-            setOnClickListener {
-                claudePane.setPaneVisible(!claudePane.isVisible())
-            }
-            setOnLongClickListener {
-                showQuickMenuDialog()
-                true
-            }
-        }
-        btnMic = TextView(this).apply {
-            text = ""
-            contentDescription = "Mic Off"
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(dockIconSize, dockIconSize)
-            setOnClickListener { toggleGeminiVoice() }
-            setOnLongClickListener {
-                showQuickMenuDialog()
-                true
-            }
-        }
-        val bottomDock = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            elevation = 14f * dp
-            setPadding(px(4), 0, px(6), 0)
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                px(38),
-                Gravity.BOTTOM or Gravity.END
-            )
-            addView(btnPaneToggle)
-            addView(btnMic)
-        }
-        syncPaneToggleBtn(false)
-        root.addView(bottomDock)
+                // 5. Controls live inside each pane's own bottom bar (FFTBOT #tradePill + AI pane URL bar)
 
         // 6. Non-Blocking Top Flash Pill
         flashLayer = FrameLayout(this).apply {
@@ -571,192 +535,39 @@ class MainActivity : Activity() {
     }
 
     private fun syncMicBtn() {
-        btnMic.text = ""
-        btnMic.contentDescription = if (micMode) "Mic On" else "Mic Off"
-        btnMic.background = buildMicToggleDrawable(micMode)
-    }
-
-    private fun buildMicToggleDrawable(active: Boolean): android.graphics.drawable.Drawable {
-        val d = dp
-        return object : android.graphics.drawable.Drawable() {
-            private val fillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                style = android.graphics.Paint.Style.FILL
-            }
-            private val strokePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                style = android.graphics.Paint.Style.STROKE
-                strokeCap = android.graphics.Paint.Cap.ROUND
-                strokeJoin = android.graphics.Paint.Join.ROUND
-            }
-            private val rect = android.graphics.RectF()
-
-            override fun draw(canvas: android.graphics.Canvas) {
-                val b = bounds
-                val cx = b.exactCenterX()
-                val cy = b.exactCenterY()
-                val r = minOf(b.width(), b.height()) * 0.5f
-                if (r <= 2f) return
-
-                val borderW = 1.8f * d
-                val bgCol = if (active) Color.parseColor("#EE10B981") else Color.parseColor("#E6000432")
-                val fgCol = Color.parseColor("#FFFFFF")
-
-                fillPaint.color = bgCol
-                canvas.drawCircle(cx, cy, r - borderW * 0.5f, fillPaint)
-                strokePaint.color = fgCol
-                strokePaint.strokeWidth = borderW
-                canvas.drawCircle(cx, cy, r - borderW * 0.5f, strokePaint)
-
-                val u = r * 0.52f
-                val lineW = 2.0f * d
-
-                // Mic capsule
-                fillPaint.color = fgCol
-                rect.set(cx - 0.27f * u, cy - 0.86f * u, cx + 0.27f * u, cy + 0.14f * u)
-                canvas.drawRoundRect(rect, 0.27f * u, 0.27f * u, fillPaint)
-
-                // U-cradle arc
-                strokePaint.color = fgCol
-                strokePaint.strokeWidth = lineW
-                rect.set(cx - 0.54f * u, cy - 0.58f * u, cx + 0.54f * u, cy + 0.42f * u)
-                canvas.drawArc(rect, 0f, 180f, false, strokePaint)
-
-                // Stem & base
-                canvas.drawLine(cx, cy + 0.42f * u, cx, cy + 0.78f * u, strokePaint)
-                canvas.drawLine(cx - 0.34f * u, cy + 0.78f * u, cx + 0.34f * u, cy + 0.78f * u, strokePaint)
-
-                // Diagonal slash when OFF
-                if (!active) {
-                    val sx1 = cx - 0.76f * u
-                    val sy1 = cy - 0.76f * u
-                    val sx2 = cx + 0.76f * u
-                    val sy2 = cy + 0.76f * u
-                    strokePaint.color = bgCol
-                    strokePaint.strokeWidth = 4.2f * d
-                    canvas.drawLine(sx1, sy1, sx2, sy2, strokePaint)
-                    strokePaint.color = fgCol
-                    strokePaint.strokeWidth = lineW
-                    canvas.drawLine(sx1, sy1, sx2, sy2, strokePaint)
-                }
-            }
-
-            override fun setAlpha(alpha: Int) {
-                fillPaint.alpha = alpha
-                strokePaint.alpha = alpha
-                invalidateSelf()
-            }
-
-            override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
-                fillPaint.colorFilter = colorFilter
-                strokePaint.colorFilter = colorFilter
-                invalidateSelf()
-            }
-
-            @Deprecated("Deprecated in Java")
-            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        if (::claudePane.isInitialized) {
+            claudePane.setMicActive(micMode)
+        }
+        if (::topWebView.isInitialized) {
+            val activeStr = if (micMode) "true" else "false"
+            topWebView.evaluateJavascript("try{if(window.__qSyncDockMic)window.__qSyncDockMic($activeStr);}catch(e){}", null)
         }
     }
 
     private fun syncPaneToggleBtn(claudeVisible: Boolean) {
-        if (!::btnPaneToggle.isInitialized) return
-        btnPaneToggle.text = ""
-        btnPaneToggle.contentDescription = if (claudeVisible) "Switch to Trading Bot" else "Switch to AI Pane"
-        btnPaneToggle.background = buildPaneToggleDrawable(claudeVisible)
+        if (!claudeVisible && ::topWebView.isInitialized) {
+            injectBotBarDockButtons(topWebView)
+        }
     }
 
-    private fun buildPaneToggleDrawable(aiVisible: Boolean): android.graphics.drawable.Drawable {
-        val density = dp
-        return object : android.graphics.drawable.Drawable() {
-            private val fillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                style = android.graphics.Paint.Style.FILL
-                color = Color.parseColor("#E6050814")
-            }
-            private val ringPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                style = android.graphics.Paint.Style.STROKE
-                strokeWidth = 1.4f * density
-                color = Color.parseColor(if (aiVisible) "#10B981" else "#A855F7")
-            }
-            private val iconFillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                style = android.graphics.Paint.Style.FILL
-                color = Color.parseColor(if (aiVisible) "#10B981" else "#00F5D4")
-            }
-            private val iconStrokePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                style = android.graphics.Paint.Style.STROKE
-                strokeWidth = 1.4f * density
-                strokeCap = android.graphics.Paint.Cap.ROUND
-                strokeJoin = android.graphics.Paint.Join.ROUND
-                color = Color.parseColor(if (aiVisible) "#10B981" else "#E2E8F0")
-            }
-            private val pinPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                style = android.graphics.Paint.Style.STROKE
-                strokeWidth = 1.25f * density
-                strokeCap = android.graphics.Paint.Cap.ROUND
-                color = Color.parseColor("#94A3B8")
-            }
-
-            override fun draw(canvas: android.graphics.Canvas) {
-                val b = bounds
-                val cx = b.exactCenterX()
-                val cy = b.exactCenterY()
-                val r = (minOf(b.width(), b.height()) / 2f) - (1.0f * density)
-                canvas.drawCircle(cx, cy, r, fillPaint)
-                canvas.drawCircle(cx, cy, r, ringPaint)
-
-                if (aiVisible) {
-                    // Trading candlestick icon (tap to return to FFTBOT)
-                    val s = r * 0.50f
-                    val bw = 1.65f * density
-                    val rad = 1.0f * density
-                    val x1 = cx - s * 0.72f
-                    canvas.drawLine(x1, cy - s * 0.75f, x1, cy + s * 0.85f, iconStrokePaint)
-                    canvas.drawRoundRect(x1 - bw, cy - s * 0.22f, x1 + bw, cy + s * 0.44f, rad, rad, iconFillPaint)
-
-                    val x2 = cx
-                    canvas.drawLine(x2, cy - s * 0.92f, x2, cy + s * 0.65f, iconStrokePaint)
-                    canvas.drawRoundRect(x2 - bw, cy - s * 0.52f, x2 + bw, cy + s * 0.18f, rad, rad, iconFillPaint)
-
-                    val x3 = cx + s * 0.72f
-                    canvas.drawLine(x3, cy - s * 0.65f, x3, cy + s * 0.88f, iconStrokePaint)
-                    canvas.drawRoundRect(x3 - bw, cy - s * 0.32f, x3 + bw, cy + s * 0.48f, rad, rad, iconFillPaint)
-                } else {
-                    // Generic company-agnostic AI microchip icon (tap to open AI pane)
-                    val s = r * 0.36f
-                    val pin = r * 0.22f
-                    val off = s * 0.45f
-                    val core = s * 0.42f
-                    // Top & bottom pins
-                    canvas.drawLine(cx - off, cy - s, cx - off, cy - s - pin, pinPaint)
-                    canvas.drawLine(cx + off, cy - s, cx + off, cy - s - pin, pinPaint)
-                    canvas.drawLine(cx - off, cy + s, cx - off, cy + s + pin, pinPaint)
-                    canvas.drawLine(cx + off, cy + s, cx + off, cy + s + pin, pinPaint)
-                    // Left & right pins
-                    canvas.drawLine(cx - s, cy - off, cx - s - pin, cy - off, pinPaint)
-                    canvas.drawLine(cx - s, cy + off, cx - s - pin, cy + off, pinPaint)
-                    canvas.drawLine(cx + s, cy - off, cx + s + pin, cy - off, pinPaint)
-                    canvas.drawLine(cx + s, cy + off, cx + s + pin, cy + off, pinPaint)
-                    // Chip frame + glowing neural core
-                    canvas.drawRoundRect(cx - s, cy - s, cx + s, cy + s, 2.0f * density, 2.0f * density, iconStrokePaint)
-                    canvas.drawRoundRect(cx - core, cy - core, cx + core, cy + core, 1.0f * density, 1.0f * density, iconFillPaint)
+    inner class NativeDockBridge {
+        @JavascriptInterface
+        fun togglePane() {
+            mainHandler.post {
+                if (::claudePane.isInitialized) {
+                    claudePane.setPaneVisible(!claudePane.isVisible())
                 }
             }
+        }
 
-            override fun setAlpha(alpha: Int) {
-                fillPaint.alpha = alpha
-                ringPaint.alpha = alpha
-                iconFillPaint.alpha = alpha
-                iconStrokePaint.alpha = alpha
-                pinPaint.alpha = alpha
-            }
+        @JavascriptInterface
+        fun toggleMic() {
+            mainHandler.post { toggleGeminiVoice() }
+        }
 
-            override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
-                fillPaint.colorFilter = colorFilter
-                ringPaint.colorFilter = colorFilter
-                iconFillPaint.colorFilter = colorFilter
-                iconStrokePaint.colorFilter = colorFilter
-                pinPaint.colorFilter = colorFilter
-            }
-
-            @Deprecated("Deprecated in Java")
-            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        @JavascriptInterface
+        fun openMenu() {
+            mainHandler.post { showQuickMenuDialog() }
         }
     }
     private fun showQuickMenuDialog() {
@@ -920,9 +731,132 @@ class MainActivity : Activity() {
         return false
     }
 
-    private fun injectBottomBarDockPadding(wv: WebView) {
-        val padPx = ((82f * 100f) / topZoomPct.coerceAtLeast(40)).toInt().coerceIn(48, 220)
-        val js = "(function(){try{var s=document.getElementById('q-dock-pad');if(!s){s=document.createElement('style');s.id='q-dock-pad';(document.head||document.documentElement).appendChild(s);}s.textContent='#tradePill{box-sizing:border-box!important;padding-right:${padPx}px!important;}';}catch(e){}})();"
+    private fun injectBotBarDockButtons(wv: WebView) {
+        val micInit = if (micMode) "true" else "false"
+        val js = """
+            (function(){
+              try {
+                var oldPad = document.getElementById('q-dock-pad');
+                if (oldPad && oldPad.parentNode) oldPad.parentNode.removeChild(oldPad);
+
+                var st = document.getElementById('q-dock-btns-css');
+                if (!st) {
+                  st = document.createElement('style');
+                  st.id = 'q-dock-btns-css';
+                  (document.head || document.documentElement).appendChild(st);
+                }
+                st.textContent =
+                  '#tradePill > button[data-q-dock="1"]{' +
+                  'position:relative;flex:0 0 32px!important;width:32px!important;min-width:32px!important;max-width:34px!important;' +
+                  'height:100%!important;padding:0!important;margin:0!important;border:none!important;' +
+                  'border-left:1px solid var(--edge, rgba(255,255,255,.16))!important;' +
+                  'background:var(--surf, #000432)!important;color:#E2E8F0!important;' +
+                  'display:inline-flex!important;align-items:center!important;justify-content:center!important;' +
+                  'cursor:pointer!important;outline:none!important;flex-shrink:0!important;}' +
+                  '#tradePill > button[data-q-dock="1"]::after,#tradePill > button[data-q-dock="1"]::before{display:none!important;}' +
+                  '#tradePill > button[data-q-dock="1"] svg{width:15px!important;height:15px!important;display:block!important;pointer-events:none!important;}' +
+                  '#tradePill > button#qDockAiBtn{color:#E2E8F0!important;}' +
+                  '#tradePill > button#qDockMicBtn.q-mic-on{background:rgba(255,46,91,.24)!important;color:#FF2E5B!important;box-shadow:inset 0 0 0 1.2px #FF2E5B!important;}';
+
+                var AI_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+                  '<path d="M9.5 3.5v3.5M14.5 3.5v3.5M9.5 17v3.5M14.5 17v3.5M3.5 9.5h3.5M3.5 14.5h3.5M17 9.5h3.5M17 14.5h3.5" stroke="#94A3B8" stroke-width="1.7" stroke-linecap="round"/>' +
+                  '<rect x="7" y="7" width="10" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/>' +
+                  '<rect x="10" y="10" width="4" height="4" rx="0.8" fill="#00F5D4"/>' +
+                  '</svg>';
+
+                var MIC_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
+                  '<rect x="9" y="3" width="6" height="10" rx="3" fill="currentColor"/>' +
+                  '<path d="M6.5 10.5a5.5 5.5 0 0 0 11 0M12 16v4M9 20h6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>' +
+                  '</svg>';
+
+                window.__qMicActive = $micInit;
+                window.__qSyncDockMic = function(active){
+                  window.__qMicActive = !!active;
+                  var b = document.getElementById('qDockMicBtn');
+                  if (!b) return;
+                  if (active) {
+                    b.classList.add('q-mic-on');
+                    b.setAttribute('aria-label', 'Mic On');
+                  } else {
+                    b.classList.remove('q-mic-on');
+                    b.setAttribute('aria-label', 'Mic Off');
+                  }
+                };
+
+                function wireBtn(btn, onTap) {
+                  if (btn.__qWired) return;
+                  btn.__qWired = true;
+                  var lpTimer = null, lpFired = false, sx = 0, sy = 0;
+                  function clearLp(){ if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } }
+                  btn.addEventListener('pointerdown', function(e){
+                    e.stopPropagation();
+                    lpFired = false;
+                    sx = e.clientX || 0; sy = e.clientY || 0;
+                    clearLp();
+                    lpTimer = setTimeout(function(){
+                      lpFired = true;
+                      try { if (window.QNativeDock) window.QNativeDock.openMenu(); } catch(err){}
+                    }, 550);
+                  }, false);
+                  btn.addEventListener('pointermove', function(e){
+                    if (Math.abs((e.clientX || 0) - sx) > 10 || Math.abs((e.clientY || 0) - sy) > 10) clearLp();
+                  }, false);
+                  btn.addEventListener('pointerup', function(e){ e.stopPropagation(); clearLp(); }, false);
+                  btn.addEventListener('pointercancel', clearLp, false);
+                  btn.addEventListener('contextmenu', function(e){ e.preventDefault(); e.stopPropagation(); }, false);
+                  btn.addEventListener('click', function(e){
+                    e.preventDefault();
+                    e.stopPropagation();
+                    clearLp();
+                    if (lpFired) { lpFired = false; return; }
+                    onTap();
+                  }, false);
+                }
+
+                function ensureDock() {
+                  var bar = document.getElementById('tradePill');
+                  if (!bar) return;
+                  var aiBtn = document.getElementById('qDockAiBtn');
+                  if (!aiBtn) {
+                    aiBtn = document.createElement('button');
+                    aiBtn.type = 'button';
+                    aiBtn.id = 'qDockAiBtn';
+                    aiBtn.setAttribute('data-q-dock', '1');
+                    aiBtn.setAttribute('aria-label', 'Switch to AI Pane');
+                    aiBtn.innerHTML = AI_SVG;
+                  }
+                  wireBtn(aiBtn, function(){
+                    try { if (window.QNativeDock) window.QNativeDock.togglePane(); } catch(err){}
+                  });
+
+                  var micBtn = document.getElementById('qDockMicBtn');
+                  if (!micBtn) {
+                    micBtn = document.createElement('button');
+                    micBtn.type = 'button';
+                    micBtn.id = 'qDockMicBtn';
+                    micBtn.setAttribute('data-q-dock', '1');
+                    micBtn.setAttribute('aria-label', 'Mic Off');
+                    micBtn.innerHTML = MIC_SVG;
+                  }
+                  wireBtn(micBtn, function(){
+                    try { if (window.QNativeDock) window.QNativeDock.toggleMic(); } catch(err){}
+                  });
+
+                  if (aiBtn.parentNode !== bar || micBtn.parentNode !== bar || bar.lastElementChild !== micBtn || micBtn.previousElementSibling !== aiBtn) {
+                    bar.appendChild(aiBtn);
+                    bar.appendChild(micBtn);
+                  }
+                  window.__qSyncDockMic(window.__qMicActive);
+                }
+
+                ensureDock();
+                if (!window.__qDockObs && document.body) {
+                  window.__qDockObs = new MutationObserver(function(){ ensureDock(); });
+                  window.__qDockObs.observe(document.body, { childList: true, subtree: true });
+                }
+              } catch(e) {}
+            })();
+        """.trimIndent()
         wv.evaluateJavascript(js, null)
     }
 
@@ -1115,6 +1049,7 @@ class MainActivity : Activity() {
                 .replace(Regex("Version/\\d+\\.\\d+\\s*"), "")
         }
         wv.addJavascriptInterface(ChartZoneBridge(), "QChartZone")
+        wv.addJavascriptInterface(NativeDockBridge(), "QNativeDock")
         CookieManager.getInstance().apply {
             setAcceptCookie(true)
             setAcceptThirdPartyCookies(wv, true)
@@ -1145,10 +1080,10 @@ class MainActivity : Activity() {
                 CookieManager.getInstance().flush()
                 if (view != null) {
                     injectTickChartZoneTracker(view)
-                    injectBottomBarDockPadding(view)
+                    injectBotBarDockButtons(view)
                     mainHandler.postDelayed({
                         injectTickChartZoneTracker(view)
-                        injectBottomBarDockPadding(view)
+                        injectBotBarDockButtons(view)
                     }, 800L)
                 }
                 if (topZoomPct != 100) {

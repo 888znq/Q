@@ -4,8 +4,14 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Context
+import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorFilter
+import android.graphics.Paint
+import android.graphics.PixelFormat
+import android.graphics.RectF
 import android.graphics.Typeface
+import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.view.Gravity
 import android.view.View
@@ -31,7 +37,9 @@ import androidx.webkit.WebViewFeature
 class QMiniClaudePane(
     private val activity: Activity,
     private val dp: Float,
-    private val onVisibilityChanged: (Boolean) -> Unit
+    private val onVisibilityChanged: (Boolean) -> Unit,
+    private val onToggleMic: () -> Unit,
+    private val onOpenMenu: () -> Unit
 ) {
     companion object {
         private const val DEFAULT_URL = "https://claude.ai"
@@ -68,6 +76,8 @@ class QMiniClaudePane(
         addView(grid)
     }
     private val urlBar: EditText
+    private val btnBotToggle: TextView
+    private val btnBarMic: TextView
 
     val rootView: LinearLayout
 
@@ -79,7 +89,7 @@ class QMiniClaudePane(
             setSelectAllOnFocus(true)
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748B"))
-            setPadding(px(10), px(6), px(10), px(6))
+            setPadding(px(10), px(5), px(10), px(5))
             background = GradientDrawable().apply {
                 cornerRadius = 8f * dp
                 setColor(Color.parseColor("#111827"))
@@ -93,11 +103,41 @@ class QMiniClaudePane(
         fun iconBtn(label: String, desc: String, tap: () -> Unit) = TextView(activity).apply {
             text = label
             contentDescription = desc
-            textSize = 16f
+            textSize = 15f
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(px(36), px(34))
+            layoutParams = LinearLayout.LayoutParams(px(30), px(30))
             setOnClickListener { tap() }
+        }
+
+        btnBotToggle = TextView(activity).apply {
+            text = ""
+            contentDescription = "Switch to Trading Bot"
+            gravity = Gravity.CENTER
+            background = buildDockBotDrawable()
+            layoutParams = LinearLayout.LayoutParams(px(30), px(30)).apply {
+                marginStart = px(4)
+            }
+            setOnClickListener { setPaneVisible(false) }
+            setOnLongClickListener {
+                onOpenMenu()
+                true
+            }
+        }
+
+        btnBarMic = TextView(activity).apply {
+            text = ""
+            contentDescription = "Mic Off"
+            gravity = Gravity.CENTER
+            background = buildDockMicDrawable(false)
+            layoutParams = LinearLayout.LayoutParams(px(30), px(30)).apply {
+                marginStart = px(5)
+            }
+            setOnClickListener { onToggleMic() }
+            setOnLongClickListener {
+                onOpenMenu()
+                true
+            }
         }
 
         val divider = View(activity).apply {
@@ -107,13 +147,15 @@ class QMiniClaudePane(
         val bottomBar = LinearLayout(activity).apply {
             gravity = Gravity.CENTER_VERTICAL
             minimumHeight = px(38)
-            setPadding(px(6), px(4), px(82), px(4))
+            setPadding(px(6), px(4), px(6), px(4))
             setBackgroundColor(Color.parseColor("#0B1020"))
             addView(urlBar, LinearLayout.LayoutParams(0, px(30), 1f).apply {
                 marginEnd = px(2)
             })
             addView(iconBtn("\u27A4", "Go") { go() })
             addView(iconBtn("\u21BB", "Reload") { current?.reload() })
+            addView(btnBotToggle)
+            addView(btnBarMic)
         }
 
         rootView = LinearLayout(activity).apply {
@@ -130,6 +172,134 @@ class QMiniClaudePane(
             addView(divider, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, px(1)))
             addView(gridWrap, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
             addView(bottomBar, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+    }
+
+    fun setMicActive(active: Boolean) {
+        btnBarMic.contentDescription = if (active) "Mic On" else "Mic Off"
+        btnBarMic.background = buildDockMicDrawable(active)
+    }
+
+    private fun buildDockBotDrawable(): Drawable {
+        val density = dp
+        return object : Drawable() {
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.parseColor("#111827")
+            }
+            private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 1.25f * density
+                color = Color.parseColor("#10B981")
+            }
+            private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.parseColor("#10B981")
+            }
+            private val wickPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 1.2f * density
+                strokeCap = Paint.Cap.ROUND
+                color = Color.parseColor("#34D399")
+            }
+
+            override fun draw(canvas: Canvas) {
+                val b = bounds
+                val cx = b.exactCenterX()
+                val cy = b.exactCenterY()
+                val r = (minOf(b.width(), b.height()) / 2f) - (0.9f * density)
+                canvas.drawCircle(cx, cy, r, fillPaint)
+                canvas.drawCircle(cx, cy, r, ringPaint)
+
+                val s = r * 0.46f
+                val bw = r * 0.105f
+                val rad = 0.8f * density
+
+                val x1 = cx - s * 0.72f
+                canvas.drawLine(x1, cy - s * 0.72f, x1, cy + s * 0.82f, wickPaint)
+                canvas.drawRoundRect(x1 - bw, cy - s * 0.22f, x1 + bw, cy + s * 0.42f, rad, rad, barPaint)
+
+                val x2 = cx
+                canvas.drawLine(x2, cy - s * 0.88f, x2, cy + s * 0.62f, wickPaint)
+                canvas.drawRoundRect(x2 - bw, cy - s * 0.50f, x2 + bw, cy + s * 0.16f, rad, rad, barPaint)
+
+                val x3 = cx + s * 0.72f
+                canvas.drawLine(x3, cy - s * 0.62f, x3, cy + s * 0.84f, wickPaint)
+                canvas.drawRoundRect(x3 - bw, cy - s * 0.30f, x3 + bw, cy + s * 0.46f, rad, rad, barPaint)
+            }
+
+            override fun setAlpha(alpha: Int) {
+                fillPaint.alpha = alpha; ringPaint.alpha = alpha; barPaint.alpha = alpha; wickPaint.alpha = alpha
+            }
+
+            override fun setColorFilter(cf: ColorFilter?) {
+                fillPaint.colorFilter = cf; ringPaint.colorFilter = cf; barPaint.colorFilter = cf; wickPaint.colorFilter = cf
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+        }
+    }
+
+    private fun buildDockMicDrawable(active: Boolean): Drawable {
+        val density = dp
+        return object : Drawable() {
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.parseColor(if (active) "#2B0C17" else "#111827")
+            }
+            private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 1.25f * density
+                color = Color.parseColor(if (active) "#FF2E5B" else "#64748B")
+            }
+            private val micFill = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.parseColor(if (active) "#FF2E5B" else "#E2E8F0")
+            }
+            private val micStroke = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 1.3f * density
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                color = Color.parseColor(if (active) "#FF2E5B" else "#E2E8F0")
+            }
+
+            override fun draw(canvas: Canvas) {
+                val b = bounds
+                val cx = b.exactCenterX()
+                val cy = b.exactCenterY()
+                val r = (minOf(b.width(), b.height()) / 2f) - (0.9f * density)
+                canvas.drawCircle(cx, cy, r, fillPaint)
+                canvas.drawCircle(cx, cy, r, ringPaint)
+
+                // Proportionally scaled microphone glyph inside 30dp circle
+                val capW = r * 0.18f
+                val capTop = cy - r * 0.48f
+                val capBot = cy + r * 0.08f
+                canvas.drawRoundRect(cx - capW, capTop, cx + capW, capBot, capW, capW, micFill)
+
+                val arcR = r * 0.34f
+                val arcCenterY = cy - r * 0.08f
+                val arcRect = RectF(cx - arcR, arcCenterY - arcR, cx + arcR, arcCenterY + arcR)
+                canvas.drawArc(arcRect, 15f, 150f, false, micStroke)
+
+                val stemTop = arcCenterY + arcR
+                val stemBot = cy + r * 0.48f
+                canvas.drawLine(cx, stemTop, cx, stemBot, micStroke)
+                canvas.drawLine(cx - r * 0.22f, stemBot, cx + r * 0.22f, stemBot, micStroke)
+            }
+
+            override fun setAlpha(alpha: Int) {
+                fillPaint.alpha = alpha; ringPaint.alpha = alpha; micFill.alpha = alpha; micStroke.alpha = alpha
+            }
+
+            override fun setColorFilter(cf: ColorFilter?) {
+                fillPaint.colorFilter = cf; ringPaint.colorFilter = cf; micFill.colorFilter = cf; micStroke.colorFilter = cf
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
         }
     }
 

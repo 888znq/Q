@@ -3,7 +3,7 @@ param(
     [string]$Pkg = "com.q.app"
 )
 $adb = if ($Serial) { @("-s", $Serial) } else { @() }
-function AdbShell([string]$cmd) { & adb @adb shell $cmd 2>$null }
+function AdbShell([string]$cmd) { $p = $ErrorActionPreference; $ErrorActionPreference = "Continue"; try { & adb @adb shell $cmd 2>$null } finally { $ErrorActionPreference = $p } }
 
 Write-Host "=== GRANTING EVERY PERMISSION + ACCESSIBILITY ($Serial) ===" -ForegroundColor Cyan
 

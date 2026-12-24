@@ -74,8 +74,6 @@ class MainActivity : Activity() {
     private var topHadError = false
     @Volatile private var tickChartNormRects: List<RectF> = emptyList()
     @Volatile private var jsTouchInTickChart: Boolean = false
-    @Volatile private var tickChartNormRects: List<RectF> = emptyList()
-    @Volatile private var jsTouchInTickChart: Boolean = false
     private var flashHideRunnable: Runnable? = null
     private var topStatusHideRunnable: Runnable? = null
     private var autoTestRx: BroadcastReceiver? = null
@@ -856,7 +854,6 @@ class MainActivity : Activity() {
                 .replace("; wv", "")
                 .replace(Regex("Version/\\d+\\.\\d+\\s*"), "")
         }
-        wv.addJavascriptInterface(ChartZoneBridge(), "QChartZone")
         wv.addJavascriptInterface(ChartZoneBridge(), "QChartZone")
         CookieManager.getInstance().apply {
             setAcceptCookie(true)

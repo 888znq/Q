@@ -67,7 +67,7 @@ object ThirdEyeLoopController {
         private set
     @Volatile var errorProgress: Float = 0.5f
         private set
-    @Volatile var shadowVisible: Boolean = true
+    @Volatile var shadowVisible: Boolean = false
         private set
 
     private var currentTask: String = ""

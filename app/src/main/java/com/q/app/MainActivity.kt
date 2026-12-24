@@ -173,13 +173,11 @@ class MainActivity : Activity() {
             }.start()
         }
 
-        // 5. Floating Draggable Gemini 4 Live Mic ON/OFF Button
-        val micSize = px(56)
+        // 5. Floating Draggable Gemini 4 Live Mic ON/OFF Icon Button (no text)
+        val micSize = px(52)
         btnMic = TextView(this).apply {
-            text = "MIC\nOFF"
-            textSize = 11f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
+            text = ""
+            contentDescription = "Mic Off"
             gravity = Gravity.CENTER
             elevation = 14f * dp
             layoutParams = FrameLayout.LayoutParams(
@@ -187,7 +185,7 @@ class MainActivity : Activity() {
                 micSize,
                 Gravity.BOTTOM or Gravity.END
             ).apply {
-                marginEnd = px(16)
+                marginEnd = px(14)
                 bottomMargin = px(28)
             }
         }
@@ -282,7 +280,15 @@ class MainActivity : Activity() {
         }
 
         showTopStatus("LOADING ${shortHost(savedTopUrl)}...", isError = false, autoHideMs = 0L)
-        topWebView.loadUrl(savedTopUrl)
+        hardLoadTopUrl(savedTopUrl)
+    }
+
+    private fun hardLoadTopUrl(rawUrl: String? = null) {
+        val src = (rawUrl ?: topWebView.url ?: DevHubClient.FFTBOT_RENDER_URL).ifBlank { DevHubClient.FFTBOT_RENDER_URL }
+        val clean = src.replace(Regex("([?&])_r=\\d+&?"), "$1").trimEnd('?', '&')
+        val sep = if (clean.contains("?")) "&" else "?"
+        topWebView.clearCache(true)
+        topWebView.loadUrl("$clean${sep}_r=${System.currentTimeMillis()}")
     }
 
     private fun syncPerimeterFromFlash(title: String, sub: String, tone: String) {
@@ -485,8 +491,7 @@ class MainActivity : Activity() {
                     },
                     onReloadBot = {
                         topHadError = false
-                        topWebView.clearCache(true)
-                        topWebView.reload()
+                        hardLoadTopUrl()
                     },
                     onCaptureScreenJpeg = { captureTopWebViewJpegBlocking() },
                     onCaptureWebDom = { captureWebViewDomBlocking() },
@@ -502,14 +507,88 @@ class MainActivity : Activity() {
     }
 
     private fun syncMicBtn() {
-        if (micMode) {
-            btnMic.text = "LIVE\nON"
-            btnMic.setTextColor(Color.parseColor("#FFFFFF"))
-            btnMic.background = roundedBg("#DD4C1D95", "#00F5D4", 99f, strokeDp = 2)
-        } else {
-            btnMic.text = "MIC\nOFF"
-            btnMic.setTextColor(Color.parseColor("#00F5D4"))
-            btnMic.background = roundedBg("#DD070B14", "#334155", 99f, strokeDp = 2)
+        btnMic.text = ""
+        btnMic.contentDescription = if (micMode) "Mic On" else "Mic Off"
+        btnMic.background = buildMicToggleDrawable(micMode)
+    }
+
+    private fun buildMicToggleDrawable(active: Boolean): android.graphics.drawable.Drawable {
+        val d = dp
+        return object : android.graphics.drawable.Drawable() {
+            private val fillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.FILL
+            }
+            private val strokePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeCap = android.graphics.Paint.Cap.ROUND
+                strokeJoin = android.graphics.Paint.Join.ROUND
+            }
+            private val rect = android.graphics.RectF()
+
+            override fun draw(canvas: android.graphics.Canvas) {
+                val b = bounds
+                val cx = b.exactCenterX()
+                val cy = b.exactCenterY()
+                val r = minOf(b.width(), b.height()) * 0.5f
+                if (r <= 2f) return
+
+                val borderW = 1.8f * d
+                val bgCol = if (active) Color.parseColor("#EE10B981") else Color.parseColor("#E6000432")
+                val fgCol = Color.parseColor("#FFFFFF")
+
+                fillPaint.color = bgCol
+                canvas.drawCircle(cx, cy, r - borderW * 0.5f, fillPaint)
+                strokePaint.color = fgCol
+                strokePaint.strokeWidth = borderW
+                canvas.drawCircle(cx, cy, r - borderW * 0.5f, strokePaint)
+
+                val u = r * 0.52f
+                val lineW = 2.0f * d
+
+                // Mic capsule
+                fillPaint.color = fgCol
+                rect.set(cx - 0.27f * u, cy - 0.86f * u, cx + 0.27f * u, cy + 0.14f * u)
+                canvas.drawRoundRect(rect, 0.27f * u, 0.27f * u, fillPaint)
+
+                // U-cradle arc
+                strokePaint.color = fgCol
+                strokePaint.strokeWidth = lineW
+                rect.set(cx - 0.54f * u, cy - 0.58f * u, cx + 0.54f * u, cy + 0.42f * u)
+                canvas.drawArc(rect, 0f, 180f, false, strokePaint)
+
+                // Stem & base
+                canvas.drawLine(cx, cy + 0.42f * u, cx, cy + 0.78f * u, strokePaint)
+                canvas.drawLine(cx - 0.34f * u, cy + 0.78f * u, cx + 0.34f * u, cy + 0.78f * u, strokePaint)
+
+                // Diagonal slash when OFF
+                if (!active) {
+                    val sx1 = cx - 0.76f * u
+                    val sy1 = cy - 0.76f * u
+                    val sx2 = cx + 0.76f * u
+                    val sy2 = cy + 0.76f * u
+                    strokePaint.color = bgCol
+                    strokePaint.strokeWidth = 4.2f * d
+                    canvas.drawLine(sx1, sy1, sx2, sy2, strokePaint)
+                    strokePaint.color = fgCol
+                    strokePaint.strokeWidth = lineW
+                    canvas.drawLine(sx1, sy1, sx2, sy2, strokePaint)
+                }
+            }
+
+            override fun setAlpha(alpha: Int) {
+                fillPaint.alpha = alpha
+                strokePaint.alpha = alpha
+                invalidateSelf()
+            }
+
+            override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+                fillPaint.colorFilter = colorFilter
+                strokePaint.colorFilter = colorFilter
+                invalidateSelf()
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
         }
     }
 
@@ -552,8 +631,7 @@ class MainActivity : Activity() {
                     7 -> {
                         topHadError = false
                         showTopStatus("RELOADING FFTBOT...", isError = false, autoHideMs = 0L)
-                        topWebView.clearCache(true)
-                        topWebView.reload()
+                        hardLoadTopUrl()
                     }
                     8 -> PatchOrchestrator.showDiagnostics()
                     9 -> showTopUrlDialog()
@@ -605,8 +683,7 @@ class MainActivity : Activity() {
             }
             .setNeutralButton("Hard Reload") { _, _ ->
                 topHadError = false
-                topWebView.clearCache(true)
-                topWebView.reload()
+                hardLoadTopUrl()
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -842,7 +919,7 @@ class MainActivity : Activity() {
             allowFileAccess = true
             mediaPlaybackRequiresUserGesture = false
             mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-            cacheMode = WebSettings.LOAD_DEFAULT
+            cacheMode = WebSettings.LOAD_NO_CACHE
             useWideViewPort = true
             loadWithOverviewMode = true
             setSupportZoom(false)

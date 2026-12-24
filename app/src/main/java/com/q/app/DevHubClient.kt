@@ -245,6 +245,18 @@ object DevHubClient {
         val totalPnl = sess?.optDouble("total", 0.0) ?: 0.0
         val wr = if (count > 0) (wins * 100.0 / count) else 0.0
         val curSessNum = sess?.optInt("cur", 0) ?: 0
+        val ssMinVal = sess?.optInt("ssMin", 1440) ?: 1440
+        val day0Ms = if (day0Sec > 0L) day0Sec * 1000L else (System.currentTimeMillis() / 86400000L) * 86400000L
+        val wMin = if (ssMinVal > 0) ssMinVal else 1440
+        val sessCount = maxOf(1, java.lang.Math.round(1440.0 / wMin).toInt())
+        val sessSec = maxOf(1, java.lang.Math.round(86400.0 / sessCount).toInt())
+        fun jsRound2(v: Double): Double = java.lang.Math.round(v * 100.0) / 100.0
+        fun sessKeyForSec(sec: Long): String {
+            val dayIdx = sec / 86400L
+            val ix = ((sec % 86400L) / sessSec.toLong()).toInt()
+            val sNum = (ix + 1).coerceIn(1, sessCount)
+            return "$dayIdx|$sNum"
+        }
 
         val sessLines = mutableListOf<String>()
         var activeSessSummary = ""
@@ -268,6 +280,7 @@ object DevHubClient {
 
         val trades = j.optJSONArray("trades")
         val byPair = linkedMapOf<String, Triple<Int, Int, Double>>()
+        val settledToday = mutableListOf<JSONObject>()
         val openLines = mutableListOf<String>()
         val recentLines = mutableListOf<String>()
         var openCount = 0
@@ -283,6 +296,7 @@ object DevHubClient {
                 val ts = if (tMs > 0L) istFmt.format(Date(tMs)) else "--:--:--"
 
                 if (status == "WON" || status == "LOST") {
+                    if (tMs >= day0Ms) settledToday.add(tr)
                     val profit = if (tr.isNull("profit")) 0.0 else tr.optDouble("profit", 0.0)
                     val prev = byPair[sym] ?: Triple(0, 0, 0.0)
                     byPair[sym] = Triple(
@@ -314,7 +328,69 @@ object DevHubClient {
             }
         }
 
+        // Exact 1:1 FFTBOT public/index.html daySeq() + histHtml() Max Drawdown & dayStreaks()
+        settledToday.sortWith(compareBy<JSONObject>(
+            { tr ->
+                val exp = if (tr.isNull("exp")) 0.0 else tr.optDouble("exp", 0.0)
+                if (!exp.isNaN() && exp > 0.0) exp else tr.optLong("t", 0L) / 1000.0
+            },
+            { tr -> tr.optLong("t", 0L) }
+        ))
+
+        var screenMaxDd = 0.0
+        var screenMaxDdSess = 0
+        var cumSess = 0.0
+        var peakSess = 0.0
+        var lastSessKey = ""
+
+        var fullDayMaxDd = 0.0
+        var cumDay = 0.0
+        var peakDay = 0.0
+
+        var curG = 0
+        var curR = 0
+        var maxG = 0
+        var maxR = 0
+
+        for (tr in settledToday) {
+            val tMs = tr.optLong("t", 0L)
+            val sec = tMs / 1000L
+            val k = sessKeyForSec(sec)
+            val sNum = k.substringAfter('|').toIntOrNull() ?: 0
+            val p = if (tr.isNull("profit")) 0.0 else tr.optDouble("profit", 0.0)
+            val st = tr.optString("status", "")
+
+            if (k != lastSessKey) {
+                lastSessKey = k
+                cumSess = 0.0
+                peakSess = 0.0
+            }
+            cumSess = jsRound2(cumSess + p)
+            if (cumSess > peakSess) peakSess = cumSess
+            val ddS = jsRound2(peakSess - cumSess)
+            if (ddS > screenMaxDd) {
+                screenMaxDd = ddS
+                screenMaxDdSess = sNum
+            }
+
+            cumDay = jsRound2(cumDay + p)
+            if (cumDay > peakDay) peakDay = cumDay
+            val ddD = jsRound2(peakDay - cumDay)
+            if (ddD > fullDayMaxDd) fullDayMaxDd = ddD
+
+            if (st == "WON") {
+                curG++
+                curR = 0
+                if (curG > maxG) maxG = curG
+            } else if (st == "LOST") {
+                curR++
+                curG = 0
+                if (curR > maxR) maxR = curR
+            }
+        }
+
         val balStr = if (bal.isNaN()) "N/A" else String.format(Locale.US, "$%.2f %s", bal, cur)
+        val worstPair = byPair.entries.minByOrNull { it.value.third }
         val pairSummary = byPair.entries
             .sortedByDescending { it.value.third }
             .joinToString(" | ") { (k, v) -> "$k(${v.first}W/${v.second}L ${fmtUsd(v.third)})" }
@@ -327,8 +403,20 @@ object DevHubClient {
                 .append(" | Settled: ").append(count).append(" (").append(wins).append("W/").append(losses).append("L, WR=")
                 .append(String.format(Locale.US, "%.2f%%", wr)).append(")")
                 .append(" | Open: ").append(openCount).append("\n")
+            append("Account Max Drawdown (FFTBOT Screen 1:1): $")
+                .append(String.format(Locale.US, "%.2f", screenMaxDd))
+                .append(if (screenMaxDdSess > 0) " (in S$screenMaxDdSess)" else "")
+                .append(" | Full-Day Equity Max DD: $")
+                .append(String.format(Locale.US, "%.2f", fullDayMaxDd))
+                .append(" | Streaks: MAX ").append(maxG).append("G / ").append(maxR).append("R\n")
+            if (worstPair != null) {
+                append("Worst Pair Net PnL (NOT Account Max Drawdown): ")
+                    .append(worstPair.key).append(" ")
+                    .append(fmtUsd(worstPair.value.third))
+                    .append(" (").append(worstPair.value.first).append("W/").append(worstPair.value.second).append("L)\n")
+            }
             if (activeSessSummary.isNotEmpty()) {
-                append("Current Hourly Session: ").append(activeSessSummary).append("\n")
+                append("Current Session (${ssMinVal}m): ").append(activeSessSummary).append("\n")
             }
             if (sessLines.isNotEmpty()) {
                 append("All Sessions Today: ").append(sessLines.joinToString(" | ")).append("\n")

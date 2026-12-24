@@ -127,6 +127,7 @@ object GeminiBrainInspector {
                 topMargin = px(8)
                 marginStart = px(8)
             }
+            visibility = View.GONE
             setOnClickListener {
                 onRequestFreshCapture {
                     mainHandler.post { showInspectorDialog(activity) }
@@ -160,6 +161,7 @@ object GeminiBrainInspector {
 
     private fun updateHudText(ctx: Context) {
         val b = hudBadge ?: return
+        if (b.visibility != View.VISIBLE) return
         val a11ySnap = HawkeyeDomCache.lastDomSnapshot
         if (a11ySnap != null) {
             lastA11yNodes = a11ySnap.elements.size

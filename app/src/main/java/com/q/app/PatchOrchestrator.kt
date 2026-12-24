@@ -66,6 +66,9 @@ object PatchOrchestrator {
     private val logs = ArrayDeque<String>()
     private val lastCommitBatch = mutableListOf<CommittedFile>()
     private var hotCacheRunnable: Runnable? = null
+    private var renderWatchRunnable: Runnable? = null
+    @Volatile private var lastRenderEtag: String = ""
+    @Volatile private var lastRenderBoot: Long = 0L
 
     fun attach(
         activity: Activity,
@@ -121,6 +124,7 @@ object PatchOrchestrator {
             override fun onViewAttachedToWindow(v: View) {}
             override fun onViewDetachedFromWindow(v: View) {
                 hotCacheRunnable?.let { mainHandler.removeCallbacks(it) }
+                renderWatchRunnable?.let { mainHandler.removeCallbacks(it) }
                 bridge?.stopWatching()
             }
         })
@@ -130,6 +134,7 @@ object PatchOrchestrator {
         setProgress(0, "#00F5D4", "IDLE Â· TAP RED \u25B2 ($activeRepo)")
         log("DEV_HUB v4.1 armed (repo=$activeRepo)")
         startHotCacheAutoSync()
+        startRenderRedeployWatcher()
         LocalRepoCache.prewarm(activeRepo) { log(it) }
     }
 
@@ -643,6 +648,8 @@ object PatchOrchestrator {
                     if (hot.optBoolean("ok", false)) {
                         val dt = System.currentTimeMillis() - tHot
                         for (fp in files) LocalRepoCache.applyPatchToRam(activeRepo, fp.path, fp.patchBody)
+                        lastRenderEtag = ""
+                        lastRenderBoot = 0L
                         mainHandler.post {
                             setProgress(98, "#00F5D4", "HOT-APPLY LIVE (${dt}ms) -> RELOADING")
                             topWebViewRef?.clearCache(true)
@@ -1021,16 +1028,57 @@ object PatchOrchestrator {
         val ctx = activityRef ?: return
         hotCacheIo.execute {
             try {
-                val res = DevHubClient.fetchHotCache("today", refresh = force)
-                val summary = res.optString("summary_text", "").trim()
-                if (summary.isNotBlank()) {
-                    HotCacheStore.updateTodayTrades(ctx, summary)
-                    log("HotCache synced (${summary.length}c)")
+                val summary = HotCacheStore.syncTodayFromRender(ctx)
+                if (!summary.isNullOrBlank()) {
+                    log("HotCache live Render /trade synced (${summary.length}c)")
                 }
             } catch (e: Throwable) {
-                Log.w(TAG, "HotCache sync skipped: ${e.message}")
+                Log.w(TAG, "HotCache Render /trade sync skipped: ${e.message}")
             }
         }
+    }
+
+    private fun startRenderRedeployWatcher() {
+        renderWatchRunnable?.let { mainHandler.removeCallbacks(it) }
+        lastRenderEtag = ""
+        lastRenderBoot = 0L
+        val r = object : Runnable {
+            override fun run() {
+                if (activeRepo.equals("FFTBOT", ignoreCase = true) && !busy.get()) {
+                    hotCacheIo.execute {
+                        try {
+                            val etag = DevHubClient.fetchRenderIndexEtag()
+                            val boot = DevHubClient.fetchRenderBootEpoch()
+                            if (lastRenderEtag.isBlank() && lastRenderBoot == 0L) {
+                                lastRenderEtag = etag
+                                lastRenderBoot = boot
+                            } else {
+                                val etagChanged = etag.isNotBlank() && lastRenderEtag.isNotBlank() && etag != lastRenderEtag
+                                val bootChanged = boot > 0L && lastRenderBoot > 0L && boot != lastRenderBoot
+                                if (etagChanged || bootChanged) {
+                                    lastRenderEtag = etag
+                                    lastRenderBoot = boot
+                                    mainHandler.post {
+                                        if (!busy.get()) {
+                                            topWebViewRef?.clearCache(true)
+                                            topWebViewRef?.loadUrl(DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis())
+                                            flash("RENDER REDEPLOYED", "Auto hard-refreshed FFTBOT", "cyan")
+                                            log("Auto hard-refreshed FFTBOT (etagChanged=$etagChanged bootChanged=$bootChanged)")
+                                        }
+                                    }
+                                } else {
+                                    if (etag.isNotBlank()) lastRenderEtag = etag
+                                    if (boot > 0L) lastRenderBoot = boot
+                                }
+                            }
+                        } catch (_: Throwable) {}
+                    }
+                }
+                mainHandler.postDelayed(this, 15000L)
+            }
+        }
+        renderWatchRunnable = r
+        mainHandler.postDelayed(r, 4000L)
     }
 
     // ---- UI HELPERS & DIAGNOSTIC DRAWER ----

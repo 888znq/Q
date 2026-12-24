@@ -250,7 +250,7 @@ class GeminiLiveVoice(
 
         val getLiveTradesDecl = JSONObject()
             .put("name", "get_live_trades")
-            .put("description", "Fetch real-time FFTBOT Render /trade telemetry (balance, UTC-day PnL, win rate, wins/losses, open trades, pairs) plus Hot Cache.")
+            .put("description", "Fetch real-time FFTBOT Render /trade 1:1 screen telemetry (balance, UTC-day PnL, Account Max Drawdown, max green/red streaks, win rate, wins/losses, sessions, open trades, worst pair net PnL, and full pair breakdown). MUST be called for ANY question about PnL, drawdown, streaks, sessions, win rate, or pairs.")
             .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject()))
 
         val inspectDomDecl = JSONObject()
@@ -459,7 +459,7 @@ class GeminiLiveVoice(
                                 respObj.put("authoritative_source", "LIVE_RENDER_TRADE_1_TO_1_SCREEN_TRUTH")
                                 respObj.put("live_render_trade", liveText)
                                 if (screenText.isNotBlank()) respObj.put("visible_on_screen_now", screenText)
-                                respObj.put("instruction", "Report ONLY these exact live numbers. Clearly distinguish Today UTC Total PnL vs Current Active Hourly Session PnL vs Open Trade unrealized PnL.")
+                                respObj.put("instruction", "Report ONLY these exact live numbers. When asked for Max Drawdown / aaj ka max drawdown, ALWAYS report the exact 'Account Max Drawdown (FFTBOT Screen 1:1)' dollar figure (and session if helpful) — NEVER substitute 'Worst Pair Net PnL' or any single pair loss. Clearly distinguish Today UTC Total PnL vs Current Session PnL vs Open Trade unrealized PnL.")
                                 val dtLive = (System.currentTimeMillis() - tLive).coerceAtLeast(1L)
                                 if (tradeErr != null) {
                                     ThirdEyeLoopController.failLoop(1, "RENDER /trade ERROR", tradeErr!!)

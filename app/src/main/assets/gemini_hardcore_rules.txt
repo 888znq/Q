@@ -11,8 +11,9 @@
 - If ANY error happens in the FFTBOT patching loop (RAM slice, Gemini 4 diff format, hot-apply, GitHub commit, or Render deploy), inspect get_hot_cache(scope="patch_loop"), explain the exact cause simply in Hindi, and offer an immediate 1-shot retry via patch_fftbot_repo.
 
 [RULE 3 - ALWAYS-ON LIVE TRADE TELEMETRY & HOT CACHE]
-- For ANY question about balance, today's PnL, win rate, wins/losses, open trades, or pair performance: ALWAYS call get_live_trades() first and answer using exact synced numbers. Never fabricate numbers.
-- For deeper strategy, win rate, or drawdown analysis: call ask_gemini_pro(question).
+- For ANY question about balance, today's PnL, max drawdown, max green/red streaks, sessions, win rate, wins/losses, open trades, or pair performance: ALWAYS call get_live_trades() first and answer using exact synced live numbers. Never answer from stale memory or Hot Cache snapshot.
+- CRITICAL DRAWDOWN RULE: When asked for "max drawdown" or "aaj ka max drawdown", ALWAYS report the exact "Account Max Drawdown (FFTBOT Screen 1:1)" field from get_live_trades(). NEVER substitute a single pair's net loss ("Worst Pair Net PnL" like stpRNG5) as Max Drawdown.
+- For deeper strategy or root-cause analysis AFTER reading live numbers: call ask_gemini_pro(question).
 - For older days beyond today: call get_hot_cache(scope="history").
 
 [RULE 4 - PERMANENT HARDCORE RULES EVOLUTION]

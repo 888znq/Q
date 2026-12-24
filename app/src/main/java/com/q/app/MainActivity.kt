@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
@@ -22,6 +23,7 @@ import android.os.Looper
 import android.os.SystemClock
 import android.text.InputType
 import android.text.TextUtils
+import android.util.Base64
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
@@ -40,6 +42,10 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.TextView
+import org.json.JSONTokener
+import java.io.ByteArrayOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.abs
 
 class MainActivity : Activity() {
@@ -105,7 +111,7 @@ class MainActivity : Activity() {
             fitsSystemWindows = true
         }
 
-        // 1. Single Full-Screen FFTBOT WebView (edge-to-edge)
+        // 1. Single Full-Screen FFTBOT WebView
         topWebView = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#000000"))
             layoutParams = FrameLayout.LayoutParams(
@@ -117,7 +123,7 @@ class MainActivity : Activity() {
         }
         root.addView(topWebView)
 
-        // 2. Top 3dp Direct API v5.0 Patching Progress Strip (tap -> Diagnostics / Rollback)
+        // 2. Top 3dp Direct API v5.0 Progress Strip
         val loopStrip = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0B1120"))
             layoutParams = FrameLayout.LayoutParams(
@@ -133,7 +139,7 @@ class MainActivity : Activity() {
         loopStrip.addView(loopFill)
         root.addView(loopStrip)
 
-        // 3. Auto-hiding Top Status Pill (tap -> URL / Hard Reload)
+        // 3. Auto-hiding Top Status Pill
         topStatusPill = TextView(this).apply {
             text = "LOADING FFTBOT..."
             textSize = 10f
@@ -149,7 +155,7 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL
             ).apply {
-                topMargin = px(8)
+                topMargin = px(32)
                 marginStart = px(10)
                 marginEnd = px(10)
             }
@@ -157,10 +163,21 @@ class MainActivity : Activity() {
         }
         root.addView(topStatusPill)
 
-        // 4. Floating Draggable Gemini 4 Live Mic ON/OFF Button
+        // 4. Live Gemini Brain Data-Point HUD Pill (top-left; tap -> full Inspector + DOM boxes toggle)
+        GeminiBrainInspector.attachHud(this, root, dp) { onDone ->
+            Thread {
+                val web = captureWebViewDomBlocking()
+                if (web.isNotBlank()) GeminiBrainInspector.onWebDomCaptured(web)
+                val a11y = runCatching { HawkeyeDomCache.scrapeFullDom(maxElements = 100, buildDump = true) }.getOrNull()
+                if (a11y != null) GeminiBrainInspector.onA11yCaptured(a11y)
+                onDone()
+            }.start()
+        }
+
+        // 5. Floating Draggable Gemini 4 Live Mic ON/OFF Button
         val micSize = px(56)
         btnMic = TextView(this).apply {
-            text = "MIC"
+            text = "MIC\nOFF"
             textSize = 11f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
@@ -178,7 +195,7 @@ class MainActivity : Activity() {
         wireDraggableMic(btnMic)
         root.addView(btnMic)
 
-        // 5. Non-Blocking Top Flash Status Pill
+        // 6. Non-Blocking Top Flash Pill
         flashLayer = FrameLayout(this).apply {
             visibility = View.GONE
             isClickable = false
@@ -197,7 +214,7 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL
             ).apply {
-                topMargin = px(14)
+                topMargin = px(36)
             }
         }
         flashTitle = TextView(this).apply {
@@ -216,7 +233,6 @@ class MainActivity : Activity() {
         flashLayer.addView(flashBox)
         root.addView(flashLayer)
 
-        // Attach Direct API v5.0 PatchOrchestrator (no bottom pane)
         PatchOrchestrator.attach(
             activity = this,
             topWebView = topWebView,
@@ -227,13 +243,11 @@ class MainActivity : Activity() {
             dp = dp,
             onFlash = { t, s, c -> flash(t, s, c) }
         )
-
         HawkeyeEngine.attachActivity(this) { _, _ -> }
 
         setContentView(root)
         syncMicBtn()
 
-        // Keep AUTO_TEST receiver active for forced_3step_test.ps1
         val rx = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
                 val cmd = intent?.getStringExtra("cmd").orEmpty()
@@ -244,6 +258,7 @@ class MainActivity : Activity() {
                             val txt = intent?.getStringExtra("text").orEmpty().trim()
                             if (txt.isNotEmpty()) PatchOrchestrator.triggerAutoPrompt(txt)
                         }
+                        "brain" -> GeminiBrainInspector.showInspectorDialog(this@MainActivity)
                     }
                 }
             }
@@ -256,41 +271,125 @@ class MainActivity : Activity() {
             registerReceiver(rx, filter)
         }
 
-        // Load full-screen FFTBOT
         showTopStatus("LOADING ${shortHost(savedTopUrl)}...", isError = false, autoHideMs = 0L)
         topWebView.loadUrl(savedTopUrl)
     }
 
+    private fun captureTopWebViewJpegBlocking(): Pair<String, String>? {
+        if (!::topWebView.isInitialized || isFinishing) return null
+        val latch = CountDownLatch(1)
+        var bmp: Bitmap? = null
+        var resTag = ""
+        mainHandler.post {
+            runCatching {
+                val w = topWebView.width
+                val h = topWebView.height
+                if (w > 40 && h > 40) {
+                    val targetW = 480
+                    val scale = (targetW.toFloat() / w.toFloat()).coerceAtMost(1f)
+                    val outW = (w * scale).toInt().coerceAtLeast(64)
+                    val outH = (h * scale).toInt().coerceAtLeast(64)
+                    val b = Bitmap.createBitmap(outW, outH, Bitmap.Config.RGB_565)
+                    val c = Canvas(b)
+                    c.scale(scale, scale)
+                    topWebView.draw(c)
+                    bmp = b
+                    resTag = "${outW}x${outH}"
+                }
+            }
+            latch.countDown()
+        }
+        latch.await(1200L, TimeUnit.MILLISECONDS)
+        val captured = bmp ?: return null
+        return try {
+            val out = ByteArrayOutputStream()
+            captured.compress(Bitmap.CompressFormat.JPEG, 55, out)
+            Base64.encodeToString(out.toByteArray(), Base64.NO_WRAP) to resTag
+        } catch (_: Throwable) {
+            null
+        } finally {
+            runCatching { captured.recycle() }
+        }
+    }
+
+    private fun captureWebViewDomBlocking(): String {
+        if (!::topWebView.isInitialized || isFinishing) return ""
+        val js = """
+            (function(){
+              try {
+                var cs = function(el){ return el ? getComputedStyle(el) : null; };
+                var canvases = Array.from(document.querySelectorAll('canvas')).slice(0, 8).map(function(el, i){
+                  var r = el.getBoundingClientRect();
+                  var st = cs(el); var pst = cs(el.parentElement);
+                  return {
+                    i: i, id: el.id || '', cls: (el.className || '').toString().slice(0,40),
+                    w: Math.round(r.width), h: Math.round(r.height),
+                    bg: st ? st.backgroundColor : '', parentBg: pst ? pst.backgroundColor : ''
+                  };
+                });
+                var interactive = Array.from(document.querySelectorAll('button,a,input,select,[role="button"],[data-pair],[data-tab]'))
+                  .filter(function(el){ var r = el.getBoundingClientRect(); return r.width > 4 && r.height > 4 && r.top < window.innerHeight && r.bottom > 0; })
+                  .slice(0, 32)
+                  .map(function(el){
+                    var st = cs(el);
+                    return {
+                      tag: el.tagName.toLowerCase(),
+                      id: el.id || '',
+                      txt: (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g,' ').trim().slice(0,36),
+                      bg: st ? st.backgroundColor : ''
+                    };
+                  });
+                var bodySt = cs(document.body);
+                return JSON.stringify({
+                  url: location.href,
+                  title: document.title,
+                  viewport: window.innerWidth + 'x' + window.innerHeight,
+                  bodyBg: bodySt ? bodySt.backgroundColor : '',
+                  canvases: canvases,
+                  controls: interactive,
+                  visibleText: (document.body && document.body.innerText ? document.body.innerText.replace(/\s+/g,' ').trim().slice(0, 1200) : '')
+                });
+              } catch(e) { return JSON.stringify({error: String(e)}); }
+            })();
+        """.trimIndent()
+        val latch = CountDownLatch(1)
+        var result = ""
+        mainHandler.post {
+            runCatching {
+                topWebView.evaluateJavascript(js) { raw ->
+                    result = runCatching {
+                        if (raw == null || raw == "null") ""
+                        else JSONTokener(raw).nextValue()?.toString().orEmpty()
+                    }.getOrDefault("")
+                    latch.countDown()
+                }
+            }.onFailure { latch.countDown() }
+        }
+        latch.await(1500L, TimeUnit.MILLISECONDS)
+        return result
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun wireDraggableMic(btn: TextView) {
-        var downRawX = 0f
-        var downRawY = 0f
-        var startTx = 0f
-        var startTy = 0f
-        var moved = false
-        var longPressed = false
-
+        var downRawX = 0f; var downRawY = 0f
+        var startTx = 0f; var startTy = 0f
+        var moved = false; var longPressed = false
         val longPressRunnable = Runnable {
             longPressed = true
             showQuickMenuDialog()
         }
-
         btn.setOnTouchListener { v, ev ->
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    downRawX = ev.rawX
-                    downRawY = ev.rawY
-                    startTx = v.translationX
-                    startTy = v.translationY
-                    moved = false
-                    longPressed = false
+                    downRawX = ev.rawX; downRawY = ev.rawY
+                    startTx = v.translationX; startTy = v.translationY
+                    moved = false; longPressed = false
                     mainHandler.postDelayed(longPressRunnable, 550L)
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
                     if (longPressed) return@setOnTouchListener true
-                    val dx = ev.rawX - downRawX
-                    val dy = ev.rawY - downRawY
+                    val dx = ev.rawX - downRawX; val dy = ev.rawY - downRawY
                     if (!moved && (abs(dx) > px(8) || abs(dy) > px(8))) {
                         moved = true
                         mainHandler.removeCallbacks(longPressRunnable)
@@ -303,9 +402,7 @@ class MainActivity : Activity() {
                 }
                 MotionEvent.ACTION_UP -> {
                     mainHandler.removeCallbacks(longPressRunnable)
-                    if (!moved && !longPressed) {
-                        toggleGeminiVoice()
-                    }
+                    if (!moved && !longPressed) toggleGeminiVoice()
                     true
                 }
                 MotionEvent.ACTION_CANCEL -> {
@@ -331,7 +428,7 @@ class MainActivity : Activity() {
     }
 
     private fun startGeminiVoice() {
-        flash("GEMINI 4 LIVE", "Resolving API key...", "purple", 1200L)
+        flash("GEMINI 4 LIVE", "Connecting voice + screen vision...", "purple", 1200L)
         Thread {
             val resolvedKey = runCatching { GeminiApiClient.resolveApiKey() }.getOrElse { "" }
             runOnUiThread {
@@ -352,6 +449,8 @@ class MainActivity : Activity() {
                         topWebView.clearCache(true)
                         topWebView.reload()
                     },
+                    onCaptureScreenJpeg = { captureTopWebViewJpegBlocking() },
+                    onCaptureWebDom = { captureWebViewDomBlocking() },
                     onStatus = { title, sub, tone -> flash(title, sub, tone) },
                     onStateChanged = { active ->
                         micMode = active
@@ -377,6 +476,8 @@ class MainActivity : Activity() {
 
     private fun showQuickMenuDialog() {
         val items = arrayOf(
+            "Gemini Brain Data Inspector",
+            "Toggle Visual DOM Boxes Overlay",
             "Direct API Text Prompt (Backup)",
             "Hard Reload FFTBOT",
             "Patch Diagnostics & Rollback",
@@ -387,16 +488,27 @@ class MainActivity : Activity() {
             .setTitle("Q v5.0 Single-Pane")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> showDirectPromptDialog()
+                    0 -> GeminiBrainInspector.showInspectorDialog(this)
                     1 -> {
+                        if (GeminiBrainInspector.domBoxesVisible) {
+                            HawkeyeOverlay.hideDomBoxes()
+                            GeminiBrainInspector.domBoxesVisible = false
+                        } else {
+                            HawkeyeDomCache.warmHotDomAsync(force = true)
+                            HawkeyeOverlay.showDomBoxes(this)
+                            GeminiBrainInspector.domBoxesVisible = true
+                        }
+                    }
+                    2 -> showDirectPromptDialog()
+                    3 -> {
                         topHadError = false
                         showTopStatus("RELOADING FFTBOT...", isError = false, autoHideMs = 0L)
                         topWebView.clearCache(true)
                         topWebView.reload()
                     }
-                    2 -> PatchOrchestrator.showDiagnostics()
-                    3 -> HawkeyeUi.showInspector(this)
-                    4 -> showTopUrlDialog()
+                    4 -> PatchOrchestrator.showDiagnostics()
+                    5 -> HawkeyeUi.showInspector(this)
+                    6 -> showTopUrlDialog()
                 }
             }
             .setNegativeButton("Close", null)
@@ -454,30 +566,19 @@ class MainActivity : Activity() {
 
     @SuppressLint("ClickableViewAccessibility")
     private fun attachReflowPinchZoom(wv: WebView) {
-        var pinchActive = false
-        var ignoreUntilUp = false
-        var dispatchingCancel = false
-        var floatZoom = topZoomPct.toFloat()
-        var lastApplyMs = 0L
-
+        var pinchActive = false; var ignoreUntilUp = false; var dispatchingCancel = false
+        var floatZoom = topZoomPct.toFloat(); var lastApplyMs = 0L
         val detector = ScaleGestureDetector(
             this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
-                    pinchActive = true
-                    ignoreUntilUp = true
-                    floatZoom = topZoomPct.toFloat()
-                    lastApplyMs = 0L
-
+                    pinchActive = true; ignoreUntilUp = true; floatZoom = topZoomPct.toFloat(); lastApplyMs = 0L
                     val now = SystemClock.uptimeMillis()
                     val cancelEv = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
-                    dispatchingCancel = true
-                    wv.onTouchEvent(cancelEv)
-                    dispatchingCancel = false
+                    dispatchingCancel = true; wv.onTouchEvent(cancelEv); dispatchingCancel = false
                     cancelEv.recycle()
                     return true
                 }
-
                 override fun onScale(d: ScaleGestureDetector): Boolean {
                     val factor = d.scaleFactor
                     if (!factor.isFinite() || factor <= 0f) return false
@@ -491,7 +592,6 @@ class MainActivity : Activity() {
                     }
                     return true
                 }
-
                 override fun onScaleEnd(d: ScaleGestureDetector) {
                     val rawPct = floatZoom.toInt().coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
                     val finalPct = if (rawPct in 97..103) 100 else rawPct
@@ -501,15 +601,13 @@ class MainActivity : Activity() {
                 }
             }
         )
-
         wv.setOnTouchListener { view, event ->
             if (dispatchingCancel) return@setOnTouchListener false
             if (event.pointerCount >= 2) view.parent?.requestDisallowInterceptTouchEvent(true)
             detector.onTouchEvent(event)
             val consume = pinchActive || ignoreUntilUp || event.pointerCount >= 2
             if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-                pinchActive = false
-                ignoreUntilUp = false
+                pinchActive = false; ignoreUntilUp = false
             }
             consume
         }
@@ -549,17 +647,14 @@ class MainActivity : Activity() {
                 .replace("; wv", "")
                 .replace(Regex("Version/\\d+\\.\\d+\\s*"), "")
         }
-
         CookieManager.getInstance().apply {
             setAcceptCookie(true)
             setAcceptThirdPartyCookies(wv, true)
         }
-
         wv.webChromeClient = object : WebChromeClient() {
             override fun onPermissionRequest(request: PermissionRequest?) {
                 request?.let { mainHandler.post { runCatching { it.grant(it.resources) } } }
             }
-
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 super.onProgressChanged(view, newProgress)
                 if (!topHadError && newProgress in 1..99) {
@@ -567,19 +662,16 @@ class MainActivity : Activity() {
                 }
             }
         }
-
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val url = request?.url?.toString() ?: return false
                 return !(url.startsWith("http://") || url.startsWith("https://"))
             }
-
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 topHadError = false
                 showTopStatus("CONNECTING ${shortHost(url)}...", isError = false, autoHideMs = 0L)
             }
-
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 CookieManager.getInstance().flush()
@@ -591,7 +683,6 @@ class MainActivity : Activity() {
                     showTopStatus("LIVE \u00B7 ${shortHost(url)}", isError = false, autoHideMs = 1400L)
                 }
             }
-
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
                 super.onReceivedError(view, request, error)
                 if (request?.isForMainFrame == true) {
@@ -601,7 +692,6 @@ class MainActivity : Activity() {
                     HawkeyeEngine.reportWebViewError("TOP", request.url?.toString(), desc)
                 }
             }
-
             override fun onReceivedHttpError(view: WebView?, request: WebResourceRequest?, errorResponse: WebResourceResponse?) {
                 super.onReceivedHttpError(view, request, errorResponse)
                 if (request?.isForMainFrame == true) {
@@ -611,7 +701,6 @@ class MainActivity : Activity() {
                     if (code >= 500) HawkeyeEngine.reportWebViewError("TOP_HTTP", request.url?.toString(), "HTTP $code")
                 }
             }
-
             override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
                 handler?.cancel()
                 topHadError = true
@@ -702,6 +791,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         flashHideRunnable?.let { mainHandler.removeCallbacks(it) }
         topStatusHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        GeminiBrainInspector.detachHud()
         liveVoice?.stop()
         autoTestRx?.let { runCatching { unregisterReceiver(it) } }
         if (::topWebView.isInitialized) topWebView.destroy()

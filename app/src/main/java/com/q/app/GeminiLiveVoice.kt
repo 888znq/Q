@@ -36,6 +36,8 @@ class GeminiLiveVoice(
     private val apiKey: String,
     private val onVoicePatch: (instruction: String) -> Unit,
     private val onReloadBot: () -> Unit,
+    private val onCaptureScreenJpeg: () -> Pair<String, String>?,
+    private val onCaptureWebDom: () -> String,
     private val onStatus: (title: String, sub: String, tone: String) -> Unit,
     private val onStateChanged: (active: Boolean) -> Unit,
     private val context: Context? = null
@@ -47,6 +49,7 @@ class GeminiLiveVoice(
         private const val OUT_RATE = 24000
         private const val CHUNK_BYTES = 3200
         private const val ECHO_TAIL_MS = 650L
+        private const val VISION_INTERVAL_MS = 3000L
         private const val WS_BASE = Gemini4LiveConfig.WS_ENDPOINT + "?key="
     }
 
@@ -71,6 +74,7 @@ class GeminiLiveVoice(
     private var ns: NoiseSuppressor? = null
     private var recordThread: Thread? = null
     private var playThread: Thread? = null
+    private var visionThread: Thread? = null
     private var player: AudioTrack? = null
     private val playerLock = Any()
 
@@ -78,6 +82,7 @@ class GeminiLiveVoice(
 
     fun sendSystemUpdate(message: String) {
         if (!running.get() || !setupDone.get()) return
+        GeminiBrainInspector.recordEvent("SYS_PUSH", message)
         val turn = JSONObject()
             .put("role", "user")
             .put("parts", JSONArray().put(JSONObject().put("text", "[SYSTEM UPDATE] $message")))
@@ -97,16 +102,17 @@ class GeminiLiveVoice(
         lastAudioRxMs.set(0L)
         lastPlayWriteDoneMs.set(0L)
         playQueue.clear()
+        GeminiBrainInspector.onMicState(true)
 
         postUi {
             onStateChanged(true)
-            onStatus("GEMINI 4 LIVE", "Connecting single-pane voice co-pilot...", "purple")
+            onStatus("GEMINI 4 LIVE", "Connecting voice + screen vision + DOM...", "purple")
         }
 
         val req = Request.Builder().url(WS_BASE + Uri.encode(apiKey.trim())).build()
         ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.d(TAG, "WS open (HTTP ${response.code}), sending v5.0 single-pane setup")
+                Log.d(TAG, "WS open (HTTP ${response.code}), sending full-vision setup")
                 sendSetup(webSocket)
             }
 
@@ -126,6 +132,7 @@ class GeminiLiveVoice(
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
                 val msg = t.message ?: response?.message ?: "Connection failed"
                 Log.e(TAG, "WS failure (code=${response?.code}): $msg", t)
+                DevHubClient.emitThirdEyeAsync("ERR", "L2", "P08", "E05", "S2", 0L, "Gemini 4 Live WS fail: ${msg.take(80)}")
                 stopInternal("VOICE ERROR", msg.take(80), "red")
             }
 
@@ -151,6 +158,7 @@ class GeminiLiveVoice(
         lastAudioRxMs.set(0L)
         lastPlayWriteDoneMs.set(0L)
         playQueue.clear()
+        GeminiBrainInspector.onMicState(false)
 
         try { ws?.close(1000, "user_stop") } catch (_: Throwable) {}
         ws = null
@@ -165,6 +173,9 @@ class GeminiLiveVoice(
         recorder = null
         recordThread?.interrupt()
         recordThread = null
+
+        visionThread?.interrupt()
+        visionThread = null
 
         playThread?.interrupt()
         playThread = null
@@ -212,45 +223,73 @@ class GeminiLiveVoice(
     }
 
     private fun sendSetup(webSocket: WebSocket) {
+        val hotCache = HotCacheStore.buildContextSnapshot(context)
+        val a11ySnap = runCatching { HawkeyeDomCache.getHotDomFast(maxAgeMs = 3000L, maxElements = 80) }.getOrNull()
+        if (a11ySnap != null) GeminiBrainInspector.onA11yCaptured(a11ySnap)
+        val webDom = runCatching { onCaptureWebDom() }.getOrElse { "" }
+        if (webDom.isNotBlank()) GeminiBrainInspector.onWebDomCaptured(webDom)
+
         val baseRules = HardcoreRulesStore.buildFullSystemInstruction(context)
-        val singlePaneOverride = """
+        val liveDomBlock = buildString {
+            append("\n\n=== LIVE SCREEN & DOM SNAPSHOT AT CONNECT ===\n")
+            if (webDom.isNotBlank()) {
+                append("FFTBOT WEBVIEW DOM:\n").append(webDom.take(2800)).append("\n")
+            }
+            if (a11ySnap != null && a11ySnap.neuralDump.isNotBlank()) {
+                append("ACCESSIBILITY DOM:\n").append(a11ySnap.neuralDump.take(1800)).append("\n")
+            }
+            append("You also receive live JPEG screenshots of the FFTBOT screen via video frames.\n")
+            append("=== END LIVE SCREEN SNAPSHOT ===")
+        }
 
-[ACTIVE ARCHITECTURE OVERRIDE - V5.0 SINGLE-PANE DIRECT GEMINI API]
-- There is NO bottom chat pane, NO prompt box, and NO payload button anymore. The screen displays ONLY the live FFTBOT app.
-- For ANY question about balance, win rate, today's PnL, open trades, or pair performance: ALWAYS call get_live_trades() first and answer crisply with exact live numbers. Never guess or invent numbers.
-- For deeper strategy, drawdown, or quantitative trade analysis: call ask_gemini_pro(question) which runs Gemini 4 Hydrogen over live telemetry.
-- Whenever Chandan asks to modify, fix, redesign, or patch anything in his FFTBOT repo: call patch_fftbot_repo(instruction) with a clear, concrete English coding instruction. That immediately triggers Direct Gemini API v5.0 (Gemini 4 Hydrogen) to slice, generate a diff, hot-apply, push to GitHub 888znq/FFTBOT, and reload the bot.
-- If Chandan asks to refresh or reload the bot screen: call reload_bot().
-- Keep spoken responses concise, direct, and grounded strictly in tool results.
-        """.trimIndent()
-
-        val sysPrompt = baseRules + "\n" + singlePaneOverride
+        val sysPrompt = baseRules + liveDomBlock
+        GeminiBrainInspector.onSessionSetup(MODEL, sysPrompt, hotCache)
 
         val getLiveTradesDecl = JSONObject()
             .put("name", "get_live_trades")
-            .put("description", "Fetch real-time FFTBOT Render /trade telemetry (balance, UTC-day PnL, win rate, wins/losses, open trades, top pairs) plus Hot Cache.")
-            .put("parameters", JSONObject()
-                .put("type", "OBJECT")
-                .put("properties", JSONObject())
-            )
+            .put("description", "Fetch real-time FFTBOT Render /trade telemetry (balance, UTC-day PnL, win rate, wins/losses, open trades, pairs) plus Hot Cache.")
+            .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject()))
+
+        val inspectDomDecl = JSONObject()
+            .put("name", "inspect_screen_dom")
+            .put("description", "Capture fresh FFTBOT WebView HTML/CSS/Canvas styles (exact colors, visible text, buttons, chart elements) AND Android Accessibility DOM #nodes, plus push a fresh screenshot frame.")
+            .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject()))
 
         val patchRepoDecl = JSONObject()
             .put("name", "patch_fftbot_repo")
-            .put("description", "Execute an immediate Direct Gemini API v5.0 code patch on 888znq/FFTBOT using Gemini 4 Hydrogen, then hot-apply, push to GitHub, and reload FFTBOT.")
+            .put("description", "Execute an immediate Direct Gemini API v5.0 code patch on 888znq/FFTBOT using Gemini 4 Hydrogen. The backend coder CANNOT hear our voice chat, so EVERY literal value (exact hex color, pixel size, label, threshold) MUST be explicitly written.")
             .put("parameters", JSONObject()
                 .put("type", "OBJECT")
                 .put("properties", JSONObject()
                     .put("instruction", JSONObject()
                         .put("type", "STRING")
-                        .put("description", "Exact, concise English engineering instruction describing the change to apply in 888znq/FFTBOT.")
+                        .put("description", "Self-contained English coding instruction with exact component/file and exact literal values (e.g., 'Change the tick chart canvas background color to pure black #000000'). NEVER say 'as requested'.")
+                    )
+                    .put("exact_values", JSONObject()
+                        .put("type", "STRING")
+                        .put("description", "Comma-separated literal values required by the edit (exact hex color, font size, threshold, label text, etc.).")
                     )
                 )
-                .put("required", JSONArray().put("instruction"))
+                .put("required", JSONArray().put("instruction").put("exact_values"))
+            )
+
+        val readCodeDecl = JSONObject()
+            .put("name", "read_repo_code")
+            .put("description", "Read live code lines directly from the 0ms RAM mirror of 888znq/FFTBOT by keyword or file:start-end spec.")
+            .put("parameters", JSONObject()
+                .put("type", "OBJECT")
+                .put("properties", JSONObject()
+                    .put("query", JSONObject()
+                        .put("type", "STRING")
+                        .put("description", "Keyword (e.g., 'tick chart background') or file spec (e.g., 'public/index.html:1-120').")
+                    )
+                )
+                .put("required", JSONArray().put("query"))
             )
 
         val askProDecl = JSONObject()
             .put("name", "ask_gemini_pro")
-            .put("description", "Run deep analysis on live FFTBOT trade performance, win rate patterns, or risk settings using Gemini 4 Hydrogen.")
+            .put("description", "Run deeper quantitative analysis on live FFTBOT trade performance, win rate patterns, or risk settings using Gemini 4 Hydrogen.")
             .put("parameters", JSONObject()
                 .put("type", "OBJECT")
                 .put("properties", JSONObject()
@@ -279,10 +318,7 @@ class GeminiLiveVoice(
         val reloadBotDecl = JSONObject()
             .put("name", "reload_bot")
             .put("description", "Hard-reload the full-screen FFTBOT web view.")
-            .put("parameters", JSONObject()
-                .put("type", "OBJECT")
-                .put("properties", JSONObject())
-            )
+            .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject()))
 
         val addHardcoreRuleDecl = JSONObject()
             .put("name", "add_hardcore_rule")
@@ -290,14 +326,8 @@ class GeminiLiveVoice(
             .put("parameters", JSONObject()
                 .put("type", "OBJECT")
                 .put("properties", JSONObject()
-                    .put("title", JSONObject()
-                        .put("type", "STRING")
-                        .put("description", "Short uppercase title for the rule.")
-                    )
-                    .put("rule_text", JSONObject()
-                        .put("type", "STRING")
-                        .put("description", "Exact permanent rule instruction to enforce.")
-                    )
+                    .put("title", JSONObject().put("type", "STRING").put("description", "Short uppercase title."))
+                    .put("rule_text", JSONObject().put("type", "STRING").put("description", "Exact permanent rule instruction."))
                 )
                 .put("required", JSONArray().put("rule_text"))
             )
@@ -320,7 +350,9 @@ class GeminiLiveVoice(
             .put("tools", JSONArray()
                 .put(JSONObject().put("functionDeclarations", JSONArray()
                     .put(getLiveTradesDecl)
+                    .put(inspectDomDecl)
                     .put(patchRepoDecl)
+                    .put(readCodeDecl)
                     .put(askProDecl)
                     .put(getHotCacheDecl)
                     .put(reloadBotDecl)
@@ -329,8 +361,44 @@ class GeminiLiveVoice(
             )
 
         val payload = JSONObject().put("setup", setup).toString()
-        Log.d(TAG, "Sent v5.0 single-pane setup (${payload.length} chars)")
+        Log.d(TAG, "Sent v5.0 full-vision setup (${payload.length} chars)")
         webSocket.send(payload)
+    }
+
+    private fun pushOneVisionFrame() {
+        if (!running.get() || !setupDone.get()) return
+        val captured = runCatching { onCaptureScreenJpeg() }.getOrNull() ?: return
+        val (b64, res) = captured
+        if (b64.isBlank()) return
+        val msg = JSONObject().put(
+            "realtimeInput",
+            JSONObject().put(
+                "video",
+                JSONObject()
+                    .put("mimeType", "image/jpeg")
+                    .put("data", b64)
+            )
+        )
+        runCatching { ws?.send(msg.toString()) }
+        val approxKb = ((b64.length * 3) / 4 / 1024).coerceAtLeast(1)
+        GeminiBrainInspector.onVisionFrameSent(approxKb, res)
+    }
+
+    private fun startVisionLoop() {
+        visionThread = Thread {
+            while (running.get() && setupDone.get()) {
+                pushOneVisionFrame()
+                try {
+                    Thread.sleep(VISION_INTERVAL_MS)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }.apply {
+            name = "GeminiLiveVision"
+            isDaemon = true
+            start()
+        }
     }
 
     private fun handleServerJson(raw: String) {
@@ -338,10 +406,13 @@ class GeminiLiveVoice(
         val json = try { JSONObject(raw) } catch (_: Throwable) { return }
 
         if (json.has("setupComplete")) {
-            Log.d(TAG, "setupComplete received - Gemini 4 Live armed")
+            Log.d(TAG, "setupComplete received - Gemini 4 Live + Vision armed")
             if (setupDone.compareAndSet(false, true)) {
                 startAudioPipeline()
-                postUi { onStatus("GEMINI 4 LIVE", "Speak: trade stats or FFTBOT patch", "green") }
+                startVisionLoop()
+                GeminiBrainInspector.recordEvent("READY", "Audio + Vision + DOM tools armed")
+                DevHubClient.emitThirdEyeAsync("OK", "L2", "P08", "E05", "S2", 0L, "Gemini 4 Live ON (audio+vision+DOM)")
+                postUi { onStatus("GEMINI 4 LIVE", "Voice + Screen Vision + DOM active", "green") }
             }
             return
         }
@@ -358,46 +429,83 @@ class GeminiLiveVoice(
                         val name = c.optString("name")
                         val args = c.optJSONObject("args") ?: JSONObject()
                         Log.d(TAG, "Tool call: $name($args)")
+                        GeminiBrainInspector.recordEvent("TOOL_CALL", "$name($args)")
 
                         when (name) {
                             "get_live_trades" -> {
                                 postUi { onStatus("LIVE /trade", "Pulling Render telemetry...", "cyan") }
+                                val tLive = System.currentTimeMillis()
                                 val respObj = JSONObject()
                                 val liveText = runCatching {
                                     DevHubClient.formatRenderTradeSummary(DevHubClient.fetchRenderTrade())
                                 }.getOrElse { "Render /trade error: ${it.message}" }
+                                val hcObj = HotCacheStore.queryScope(context, "today")
+                                GeminiBrainInspector.onHotCacheUpdated(HotCacheStore.buildContextSnapshot(context))
                                 respObj.put("live_render_trade", liveText)
-                                respObj.put("hot_cache", HotCacheStore.queryScope(context, "today"))
-                                responses.put(JSONObject()
-                                    .put("id", id)
-                                    .put("name", name)
-                                    .put("response", respObj)
-                                )
+                                respObj.put("hot_cache", hcObj)
+                                val dtLive = (System.currentTimeMillis() - tLive).coerceAtLeast(1L)
+                                DevHubClient.emitThirdEyeAsync("OK", "L3", "P14", "E05", "S2", dtLive, "Voice get_live_trades synced (${dtLive}ms)")
+                                responses.put(JSONObject().put("id", id).put("name", name).put("response", respObj))
+                            }
+                            "inspect_screen_dom" -> {
+                                postUi { onStatus("DOM + VISION", "Inspecting live FFTBOT screen...", "cyan") }
+                                pushOneVisionFrame()
+                                val webDom = runCatching { onCaptureWebDom() }.getOrElse { "WebDOM error: ${it.message}" }
+                                if (webDom.isNotBlank()) GeminiBrainInspector.onWebDomCaptured(webDom)
+                                val a11ySnap = runCatching { HawkeyeDomCache.scrapeFullDom(maxElements = 100, buildDump = true) }.getOrNull()
+                                if (a11ySnap != null) GeminiBrainInspector.onA11yCaptured(a11ySnap)
+                                DevHubClient.emitThirdEyeAsync("OK", "L1", "P04", "E05", "S1", 0L, "Voice DOM+Vision (a11y=${a11ySnap?.elements?.size ?: 0}, vis=${GeminiBrainInspector.visionFramesSent}f)")
+                                val respObj = JSONObject()
+                                    .put("webview_dom", webDom.take(4500))
+                                    .put("accessibility_dom", (a11ySnap?.neuralDump ?: "ACCESSIBILITY_NOT_CONNECTED").take(2500))
+                                    .put("vision_frames_sent", GeminiBrainInspector.visionFramesSent)
+                                responses.put(JSONObject().put("id", id).put("name", name).put("response", respObj))
                             }
                             "patch_fftbot_repo" -> {
-                                val instruction = args.optString("instruction", "").trim()
+                                val baseInstr = args.optString("instruction", "").trim()
+                                val exactVals = args.optString("exact_values", "").trim()
+                                val instruction = if (exactVals.isNotEmpty() && !baseInstr.contains(exactVals, ignoreCase = true)) {
+                                    "$baseInstr (EXACT VALUES: $exactVals)"
+                                } else {
+                                    baseInstr
+                                }
                                 if (instruction.isEmpty()) {
                                     responses.put(JSONObject()
-                                        .put("id", id)
-                                        .put("name", name)
+                                        .put("id", id).put("name", name)
                                         .put("response", JSONObject().put("status", "error").put("reason", "Empty patch instruction"))
                                     )
                                 } else {
+                                    DevHubClient.emitThirdEyeAsync("OK", "L4", "P16", "E05", "S1", 0L, "Voice -> Patch v5.0: ${instruction.take(80)}")
                                     postUi {
                                         onStatus("VOICE -> PATCH v5.0", instruction.take(52), "purple")
                                         onVoicePatch(instruction)
                                     }
                                     responses.put(JSONObject()
-                                        .put("id", id)
-                                        .put("name", name)
+                                        .put("id", id).put("name", name)
                                         .put("response", JSONObject()
                                             .put("status", "patch_started")
                                             .put("model", GeminiApiClient.MODEL_PRO)
                                             .put("instruction", instruction)
-                                            .put("note", "Direct Gemini API v5.0 patching started; a system update will follow once applied.")
                                         )
                                     )
                                 }
+                            }
+                            "read_repo_code" -> {
+                                val q = args.optString("query", "").trim()
+                                val snippet = runCatching {
+                                    if (q.matches(Regex("""^[^:\s]+:\d+-\d+$"""))) {
+                                        LocalRepoCache.localSliceSpecs("FFTBOT", listOf(q))
+                                    } else {
+                                        LocalRepoCache.localAutoSlice("FFTBOT", q)
+                                    }
+                                }.getOrNull().orEmpty()
+                                responses.put(JSONObject()
+                                    .put("id", id).put("name", name)
+                                    .put("response", JSONObject()
+                                        .put("query", q)
+                                        .put("code_slice", snippet.ifBlank { "No RAM match found for '$q'" }.take(5000))
+                                    )
+                                )
                             }
                             "ask_gemini_pro" -> {
                                 val question = args.optString("question", "").trim()
@@ -411,39 +519,26 @@ class GeminiLiveVoice(
                                         turns = listOf(GeminiApiClient.Turn("user", "$live\n\nQUESTION:\n$question")),
                                         temperature = 0.2
                                     )
-                                    JSONObject()
-                                        .put("model", res.modelUsed)
-                                        .put("latency_ms", res.latencyMs)
-                                        .put("analysis", res.text)
+                                    DevHubClient.emitThirdEyeAsync("OK", "L3", "P14", "E05", "S2", res.latencyMs, "Voice Pro analysis (${res.modelUsed}, ${res.latencyMs}ms)")
+                                    JSONObject().put("model", res.modelUsed).put("latency_ms", res.latencyMs).put("analysis", res.text)
                                 }.getOrElse {
                                     JSONObject().put("error", it.message ?: "Analysis failed")
                                 }
-                                responses.put(JSONObject()
-                                    .put("id", id)
-                                    .put("name", name)
-                                    .put("response", answer)
-                                )
+                                responses.put(JSONObject().put("id", id).put("name", name).put("response", answer))
                             }
                             "get_hot_cache" -> {
                                 val scope = args.optString("scope", "today")
                                 val data = HotCacheStore.queryScope(context, scope)
+                                GeminiBrainInspector.onHotCacheUpdated(HotCacheStore.buildContextSnapshot(context))
                                 postUi { onStatus("FFTBOT HOT CACHE", "Synced $scope snapshot", "cyan") }
-                                responses.put(JSONObject()
-                                    .put("id", id)
-                                    .put("name", name)
-                                    .put("response", data)
-                                )
+                                responses.put(JSONObject().put("id", id).put("name", name).put("response", data))
                             }
                             "reload_bot" -> {
                                 postUi {
                                     onStatus("RELOADING FFTBOT", "Refreshing live bot view...", "cyan")
                                     onReloadBot()
                                 }
-                                responses.put(JSONObject()
-                                    .put("id", id)
-                                    .put("name", name)
-                                    .put("response", JSONObject().put("status", "reloaded"))
-                                )
+                                responses.put(JSONObject().put("id", id).put("name", name).put("response", JSONObject().put("status", "reloaded")))
                             }
                             "add_hardcore_rule" -> {
                                 val title = args.optString("title", "CUSTOM HARDCORE RULE")
@@ -451,11 +546,7 @@ class GeminiLiveVoice(
                                 val res = HardcoreRulesStore.addPendingRule(context, title, ruleTxt)
                                 val rNum = res.optInt("rule_number", 0)
                                 postUi { onStatus("HARDCORE RULE #$rNum", "Active now - staged for repo patch", "green") }
-                                responses.put(JSONObject()
-                                    .put("id", id)
-                                    .put("name", name)
-                                    .put("response", res)
-                                )
+                                responses.put(JSONObject().put("id", id).put("name", name).put("response", res))
                             }
                         }
                     }
@@ -479,9 +570,11 @@ class GeminiLiveVoice(
 
         sc.optJSONObject("inputTranscription")?.optString("text")?.takeIf { it.isNotBlank() }?.let {
             Log.d(TAG, "User heard: $it")
+            GeminiBrainInspector.recordEvent("USER", it)
         }
         sc.optJSONObject("outputTranscription")?.optString("text")?.takeIf { it.isNotBlank() }?.let {
             Log.d(TAG, "Gemini said: $it")
+            GeminiBrainInspector.recordEvent("GEMINI", it)
         }
 
         val turn = sc.optJSONObject("modelTurn") ?: return
@@ -629,9 +722,7 @@ class GeminiLiveVoice(
                 } catch (_: Throwable) {
                 } finally {
                     lastPlayWriteDoneMs.set(SystemClock.elapsedRealtime())
-                    if (playQueue.isEmpty()) {
-                        playingNow.set(false)
-                    }
+                    if (playQueue.isEmpty()) playingNow.set(false)
                 }
             }
             playingNow.set(false)

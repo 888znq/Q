@@ -148,7 +148,7 @@ object DirectApiPatchLoop {
         }
         val sliceMs = System.currentTimeMillis() - tSlice
         onLog("API v5.0 initial slice $targetSpec (${initialSlice.length}c, ${sliceMs}ms)")
-        DevHubClient.emitThirdEyeAsync("OK", "L4", "P15", "E06", "S1", sliceMs, "Slice $targetSpec (${initialSlice.length}c)")
+        DevHubClient.emitThirdEyeAsync(if (sliceMs <= 50L || targetSpec == "RAM_AUTO_SLICE") "OK" else "DRIFT", "L4", "P15", "E06", "S1", sliceMs, "Slice $targetSpec (${initialSlice.length}c, ${sliceMs}ms)")
 
         val sys = buildString {
             append("You are Q API v5.0 deterministic code patcher for 888znq/").append(repo).append(".\n")

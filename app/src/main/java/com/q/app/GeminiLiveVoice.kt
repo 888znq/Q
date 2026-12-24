@@ -103,6 +103,7 @@ class GeminiLiveVoice(
         lastPlayWriteDoneMs.set(0L)
         playQueue.clear()
         GeminiBrainInspector.onMicState(true)
+        ThirdEyeLoopController.startLoop("CONNECT GEMINI 4 LIVE", 0)
 
         postUi {
             onStateChanged(true)
@@ -133,6 +134,7 @@ class GeminiLiveVoice(
                 val msg = t.message ?: response?.message ?: "Connection failed"
                 Log.e(TAG, "WS failure (code=${response?.code}): $msg", t)
                 DevHubClient.emitThirdEyeAsync("ERR", "L2", "P08", "E05", "S2", 0L, "Gemini 4 Live WS fail: ${msg.take(80)}")
+                ThirdEyeLoopController.failLoop(0, "GEMINI 4 LIVE WS ERROR", msg)
                 stopInternal("VOICE ERROR", msg.take(80), "red")
             }
 
@@ -412,6 +414,7 @@ class GeminiLiveVoice(
                 startVisionLoop()
                 GeminiBrainInspector.recordEvent("READY", "Audio + Vision + DOM tools armed")
                 DevHubClient.emitThirdEyeAsync("OK", "L2", "P08", "E05", "S2", 0L, "Gemini 4 Live ON (audio+vision+DOM)")
+                ThirdEyeLoopController.completeLoop("GEMINI 4 LIVE ARMED")
                 postUi { onStatus("GEMINI 4 LIVE", "Voice + Screen Vision + DOM active", "green") }
             }
             return
@@ -433,21 +436,34 @@ class GeminiLiveVoice(
 
                         when (name) {
                             "get_live_trades" -> {
+                                ThirdEyeLoopController.startLoop("VOICE: LIVE TRADES", 0)
+                                ThirdEyeLoopController.enterStage(1, "Fetching Render /trade")
                                 postUi { onStatus("LIVE /trade", "Pulling Render telemetry...", "cyan") }
                                 val tLive = System.currentTimeMillis()
                                 val respObj = JSONObject()
+                                var tradeErr: String? = null
                                 val liveText = runCatching {
                                     DevHubClient.formatRenderTradeSummary(DevHubClient.fetchRenderTrade())
-                                }.getOrElse { "Render /trade error: ${it.message}" }
+                                }.getOrElse {
+                                    tradeErr = it.message ?: "Render /trade failed"
+                                    "Render /trade error: $tradeErr"
+                                }
                                 val hcObj = HotCacheStore.queryScope(context, "today")
                                 GeminiBrainInspector.onHotCacheUpdated(HotCacheStore.buildContextSnapshot(context))
                                 respObj.put("live_render_trade", liveText)
                                 respObj.put("hot_cache", hcObj)
                                 val dtLive = (System.currentTimeMillis() - tLive).coerceAtLeast(1L)
-                                DevHubClient.emitThirdEyeAsync("OK", "L3", "P14", "E05", "S2", dtLive, "Voice get_live_trades synced (${dtLive}ms)")
+                                if (tradeErr != null) {
+                                    ThirdEyeLoopController.failLoop(1, "RENDER /trade ERROR", tradeErr!!)
+                                } else {
+                                    DevHubClient.emitThirdEyeAsync("OK", "L3", "P14", "E05", "S2", dtLive, "Voice get_live_trades synced (${dtLive}ms)")
+                                    ThirdEyeLoopController.completeLoop("LIVE /trade (${dtLive}ms)")
+                                }
                                 responses.put(JSONObject().put("id", id).put("name", name).put("response", respObj))
                             }
                             "inspect_screen_dom" -> {
+                                ThirdEyeLoopController.startLoop("VOICE: DOM + VISION", 0)
+                                ThirdEyeLoopController.enterStage(1, "Capturing Web+A11Y DOM")
                                 postUi { onStatus("DOM + VISION", "Inspecting live FFTBOT screen...", "cyan") }
                                 pushOneVisionFrame()
                                 val webDom = runCatching { onCaptureWebDom() }.getOrElse { "WebDOM error: ${it.message}" }
@@ -455,6 +471,7 @@ class GeminiLiveVoice(
                                 val a11ySnap = runCatching { HawkeyeDomCache.scrapeFullDom(maxElements = 100, buildDump = true) }.getOrNull()
                                 if (a11ySnap != null) GeminiBrainInspector.onA11yCaptured(a11ySnap)
                                 DevHubClient.emitThirdEyeAsync("OK", "L1", "P04", "E05", "S1", 0L, "Voice DOM+Vision (a11y=${a11ySnap?.elements?.size ?: 0}, vis=${GeminiBrainInspector.visionFramesSent}f)")
+                                ThirdEyeLoopController.completeLoop("DOM + VISION SYNCED")
                                 val respObj = JSONObject()
                                     .put("webview_dom", webDom.take(4500))
                                     .put("accessibility_dom", (a11ySnap?.neuralDump ?: "ACCESSIBILITY_NOT_CONNECTED").take(2500))
@@ -469,12 +486,23 @@ class GeminiLiveVoice(
                                 } else {
                                     baseInstr
                                 }
-                                if (instruction.isEmpty()) {
+                                if (PatchOrchestrator.isBusy()) {
+                                    responses.put(JSONObject()
+                                        .put("id", id).put("name", name)
+                                        .put("response", JSONObject()
+                                            .put("status", "already_running")
+                                            .put("note", "Patch is already in progress. Do not call patch_fftbot_repo again.")
+                                        )
+                                    )
+                                } else if (instruction.isEmpty()) {
+                                    ThirdEyeLoopController.failLoop(0, "EMPTY PATCH INSTRUCTION", "Gemini 4 Live sent an empty patch instruction.")
                                     responses.put(JSONObject()
                                         .put("id", id).put("name", name)
                                         .put("response", JSONObject().put("status", "error").put("reason", "Empty patch instruction"))
                                     )
                                 } else {
+                                    ThirdEyeLoopController.startLoop("PATCH: ${instruction.take(32)}", 0)
+                                    ThirdEyeLoopController.completeStage(0, 0L, instruction.take(48))
                                     DevHubClient.emitThirdEyeAsync("OK", "L4", "P16", "E05", "S1", 0L, "Voice -> Patch v5.0: ${instruction.take(80)}")
                                     postUi {
                                         onStatus("VOICE -> PATCH v5.0", instruction.take(52), "purple")
@@ -509,6 +537,8 @@ class GeminiLiveVoice(
                             }
                             "ask_gemini_pro" -> {
                                 val question = args.optString("question", "").trim()
+                                ThirdEyeLoopController.startLoop("PRO: ${question.take(28)}", 0)
+                                ThirdEyeLoopController.enterStage(2, "gemini-4-hydrogen analysis")
                                 postUi { onStatus("GEMINI 4 ANALYSIS", question.take(48), "cyan") }
                                 val answer = runCatching {
                                     val live = DevHubClient.formatRenderTradeSummary(DevHubClient.fetchRenderTrade())
@@ -520,9 +550,12 @@ class GeminiLiveVoice(
                                         temperature = 0.2
                                     )
                                     DevHubClient.emitThirdEyeAsync("OK", "L3", "P14", "E05", "S2", res.latencyMs, "Voice Pro analysis (${res.modelUsed}, ${res.latencyMs}ms)")
+                                    ThirdEyeLoopController.completeLoop("G4 PRO (${res.latencyMs}ms)")
                                     JSONObject().put("model", res.modelUsed).put("latency_ms", res.latencyMs).put("analysis", res.text)
                                 }.getOrElse {
-                                    JSONObject().put("error", it.message ?: "Analysis failed")
+                                    val msg = it.message ?: "Analysis failed"
+                                    ThirdEyeLoopController.failLoop(2, "GEMINI 4 PRO ERROR", msg)
+                                    JSONObject().put("error", msg)
                                 }
                                 responses.put(JSONObject().put("id", id).put("name", name).put("response", answer))
                             }
@@ -612,6 +645,7 @@ class GeminiLiveVoice(
 
         if (rec.state != AudioRecord.STATE_INITIALIZED) {
             rec.release()
+            ThirdEyeLoopController.failLoop(0, "MIC INIT ERROR", "AudioRecord failed to initialize.")
             stopInternal("MIC ERROR", "AudioRecord failed to initialize", "red")
             return
         }

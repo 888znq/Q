@@ -123,18 +123,13 @@ class MainActivity : Activity() {
         }
         root.addView(topWebView)
 
-        // 2. Top 3dp Direct API v5.0 Progress Strip
+        // 2. Hidden compatibility strip for PatchOrchestrator (visualized by 4-Edge Perimeter instead)
         val loopStrip = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#0B1120"))
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                px(3),
-                Gravity.TOP
-            )
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, 1)
         }
         loopFill = View(this).apply {
-            setBackgroundColor(Color.parseColor("#00F5D4"))
-            layoutParams = FrameLayout.LayoutParams(0, FrameLayout.LayoutParams.MATCH_PARENT)
+            layoutParams = FrameLayout.LayoutParams(0, 1)
         }
         loopStrip.addView(loopFill)
         root.addView(loopStrip)
@@ -155,7 +150,7 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL
             ).apply {
-                topMargin = px(32)
+                topMargin = px(34)
                 marginStart = px(10)
                 marginEnd = px(10)
             }
@@ -163,7 +158,7 @@ class MainActivity : Activity() {
         }
         root.addView(topStatusPill)
 
-        // 4. Live Gemini Brain Data-Point HUD Pill (top-left; tap -> full Inspector + DOM boxes toggle)
+        // 4. Live Gemini Brain Data-Point HUD Pill (top-left)
         GeminiBrainInspector.attachHud(this, root, dp) { onDone ->
             Thread {
                 val web = captureWebViewDomBlocking()
@@ -189,7 +184,7 @@ class MainActivity : Activity() {
                 Gravity.BOTTOM or Gravity.END
             ).apply {
                 marginEnd = px(16)
-                bottomMargin = px(20)
+                bottomMargin = px(28)
             }
         }
         wireDraggableMic(btnMic)
@@ -214,7 +209,7 @@ class MainActivity : Activity() {
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL
             ).apply {
-                topMargin = px(36)
+                topMargin = px(38)
             }
         }
         flashTitle = TextView(this).apply {
@@ -233,6 +228,9 @@ class MainActivity : Activity() {
         flashLayer.addView(flashBox)
         root.addView(flashLayer)
 
+        // 7. 4-Edge Third Eye Segmented Perimeter + Shadow Workflow Strip + Stop-Point Error Pill
+        ThirdEyeLoopController.attach(this, root, dp)
+
         PatchOrchestrator.attach(
             activity = this,
             topWebView = topWebView,
@@ -241,7 +239,10 @@ class MainActivity : Activity() {
             barPrompt = null,
             btnPayload = null,
             dp = dp,
-            onFlash = { t, s, c -> flash(t, s, c) }
+            onFlash = { t, s, c ->
+                flash(t, s, c)
+                syncPerimeterFromFlash(t, s, c)
+            }
         )
         HawkeyeEngine.attachActivity(this) { _, _ -> }
 
@@ -259,6 +260,11 @@ class MainActivity : Activity() {
                             if (txt.isNotEmpty()) PatchOrchestrator.triggerAutoPrompt(txt)
                         }
                         "brain" -> GeminiBrainInspector.showInspectorDialog(this@MainActivity)
+                        "preview_ok" -> ThirdEyeLoopController.runPreview(-1)
+                        "preview_err" -> {
+                            val st = intent?.getIntExtra("stage", 2) ?: 2
+                            ThirdEyeLoopController.runPreview(st)
+                        }
                     }
                 }
             }
@@ -273,6 +279,34 @@ class MainActivity : Activity() {
 
         showTopStatus("LOADING ${shortHost(savedTopUrl)}...", isError = false, autoHideMs = 0L)
         topWebView.loadUrl(savedTopUrl)
+    }
+
+    private fun syncPerimeterFromFlash(title: String, sub: String, tone: String) {
+        val t = title.uppercase()
+        val s = sub.uppercase()
+        when (tone) {
+            "red" -> {
+                val stage = when {
+                    t.contains("PUSH") || s.contains("GITHUB") -> 5
+                    t.contains("APPLY") || t.contains("PATCH") || s.contains("SNIPPET") || s.contains("ANCHOR") -> 4
+                    t.contains("API") || t.contains("GEMINI") -> 2
+                    t.contains("SLICE") || t.contains("TRADE") -> 1
+                    else -> -1
+                }
+                ThirdEyeLoopController.failLoop(stage, title, sub)
+            }
+            "green" -> {
+                if (t.contains("PUSH") || s.contains("GITHUB") || t.contains("COMPLETE") || t.contains("LIVE")) {
+                    if (ThirdEyeLoopController.isRunning()) {
+                        ThirdEyeLoopController.completeLoop("$title $sub".trim())
+                    }
+                } else if (t.contains("HOT") || t.contains("PATCH") || t.contains("APPLIED") || s.contains("HOT-APPLY")) {
+                    ThirdEyeLoopController.completeStage(4, 0L, "$title $sub".trim())
+                    ThirdEyeLoopController.enterStage(5, "BG GitHub Sync")
+                    ThirdEyeLoopController.schedulePushFinish(4200L)
+                }
+            }
+        }
     }
 
     private fun captureTopWebViewJpegBlocking(): Pair<String, String>? {
@@ -433,6 +467,7 @@ class MainActivity : Activity() {
             val resolvedKey = runCatching { GeminiApiClient.resolveApiKey() }.getOrElse { "" }
             runOnUiThread {
                 if (resolvedKey.isBlank()) {
+                    ThirdEyeLoopController.failLoop(0, "KEY MISSING", "Could not resolve Gemini API key from Firebase.")
                     flash("KEY MISSING", "Could not resolve Gemini API key", "red", 2500L)
                     return@runOnUiThread
                 }
@@ -477,11 +512,14 @@ class MainActivity : Activity() {
     private fun showQuickMenuDialog() {
         val items = arrayOf(
             "Gemini Brain Data Inspector",
+            "Toggle Shadow Workflow Strip",
+            "Preview Perimeter: Full Green Sweep",
+            "Preview Perimeter: Red Error Stop-Button",
+            "Reset Perimeter Loop",
             "Toggle Visual DOM Boxes Overlay",
             "Direct API Text Prompt (Backup)",
             "Hard Reload FFTBOT",
             "Patch Diagnostics & Rollback",
-            "Hawkeye Inspector",
             "Edit Bot URL"
         )
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
@@ -490,6 +528,13 @@ class MainActivity : Activity() {
                 when (which) {
                     0 -> GeminiBrainInspector.showInspectorDialog(this)
                     1 -> {
+                        val on = ThirdEyeLoopController.toggleShadowStrip()
+                        flash("SHADOW WORKFLOW", if (on) "Visible in background" else "Hidden", "cyan")
+                    }
+                    2 -> ThirdEyeLoopController.runPreview(-1)
+                    3 -> ThirdEyeLoopController.runPreview(2)
+                    4 -> ThirdEyeLoopController.resetToIdle()
+                    5 -> {
                         if (GeminiBrainInspector.domBoxesVisible) {
                             HawkeyeOverlay.hideDomBoxes()
                             GeminiBrainInspector.domBoxesVisible = false
@@ -499,16 +544,15 @@ class MainActivity : Activity() {
                             GeminiBrainInspector.domBoxesVisible = true
                         }
                     }
-                    2 -> showDirectPromptDialog()
-                    3 -> {
+                    6 -> showDirectPromptDialog()
+                    7 -> {
                         topHadError = false
                         showTopStatus("RELOADING FFTBOT...", isError = false, autoHideMs = 0L)
                         topWebView.clearCache(true)
                         topWebView.reload()
                     }
-                    4 -> PatchOrchestrator.showDiagnostics()
-                    5 -> HawkeyeUi.showInspector(this)
-                    6 -> showTopUrlDialog()
+                    8 -> PatchOrchestrator.showDiagnostics()
+                    9 -> showTopUrlDialog()
                 }
             }
             .setNegativeButton("Close", null)
@@ -791,6 +835,7 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         flashHideRunnable?.let { mainHandler.removeCallbacks(it) }
         topStatusHideRunnable?.let { mainHandler.removeCallbacks(it) }
+        ThirdEyeLoopController.detach()
         GeminiBrainInspector.detachHud()
         liveVoice?.stop()
         autoTestRx?.let { runCatching { unregisterReceiver(it) } }

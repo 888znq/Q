@@ -24,9 +24,11 @@ object DirectApiPatchLoop {
         onReady: (String) -> Unit,
         onError: (String, String) -> Unit
     ) {
+        ThirdEyeLoopController.startLoop("INIT $repo", 0)
         io.execute {
             val t0 = System.currentTimeMillis()
             try {
+                ThirdEyeLoopController.enterStage(1, "Hydrating init pack")
                 GeminiApiClient.resolveApiKey()
                 val prewarmed = LocalRepoCache.getPrewarmedInit(repo)
                 val pack = if (!prewarmed.isNullOrBlank()) {
@@ -39,14 +41,17 @@ object DirectApiPatchLoop {
                 val dt = System.currentTimeMillis() - t0
                 onLog("API v5.0 armed for $repo (${cachedInitPack.length}c context, ${dt}ms)")
                 DevHubClient.emitThirdEyeAsync("OK", "L2", "P09", "E05", "S2", dt, "API v5.0 READY ($repo, ${dt}ms)")
+                ThirdEyeLoopController.completeLoop("API v5.0 READY (${dt}ms)")
                 mainHandler.post {
                     onProgress(28, "#10B981", "API v5.0 READY ($repo)")
                     onReady("READY ($repo | API v5.0)")
                 }
             } catch (e: Throwable) {
                 val dt = System.currentTimeMillis() - t0
-                DevHubClient.emitThirdEyeAsync("ERR", "L2", "P09", "E05", "S2", dt, "API v5.0 init failed: ${e.message}")
-                mainHandler.post { onError("API v5.0 INIT FAILED", e.message ?: "Unknown error") }
+                val errMsg = e.message ?: "Unknown error"
+                DevHubClient.emitThirdEyeAsync("ERR", "L2", "P09", "E05", "S2", dt, "API v5.0 init failed: $errMsg")
+                ThirdEyeLoopController.failLoop(2, "API v5.0 INIT FAILED", errMsg)
+                mainHandler.post { onError("API v5.0 INIT FAILED", errMsg) }
             }
         }
     }
@@ -64,6 +69,9 @@ object DirectApiPatchLoop {
         onError: (String, String) -> Unit,
         showDialog: Boolean = true
     ) {
+        if (!ThirdEyeLoopController.isRunning()) {
+            ThirdEyeLoopController.startLoop(if (isTradeQuery) "TRADE: ${userPrompt.take(28)}" else "PATCH: ${userPrompt.take(28)}", 0)
+        }
         io.execute {
             try {
                 if (cachedInitPack.isBlank()) {
@@ -78,8 +86,10 @@ object DirectApiPatchLoop {
                     runCodePatch(activity, repo, userPrompt, onLog, onProgress, onPatch, onReply, onError, showDialog)
                 }
             } catch (e: Throwable) {
-                DevHubClient.emitThirdEyeAsync("ERR", "L4", "P17", "E05", "S2", 0L, "API v5.0 error: ${e.message}")
-                mainHandler.post { onError("API v5.0 ERROR", e.message ?: "Request failed") }
+                val errMsg = e.message ?: "Request failed"
+                DevHubClient.emitThirdEyeAsync("ERR", "L4", "P17", "E05", "S2", 0L, "API v5.0 error: $errMsg")
+                ThirdEyeLoopController.failLoop(-1, "API v5.0 ERROR", errMsg)
+                mainHandler.post { onError("API v5.0 ERROR", errMsg) }
             }
         }
     }
@@ -93,15 +103,18 @@ object DirectApiPatchLoop {
         onReply: (String) -> Unit,
         showDialog: Boolean
     ) {
+        ThirdEyeLoopController.enterStage(1, "Fetching Render /trade")
         mainHandler.post { onProgress(42, "#00F5D4", "API v5.0: FETCHING LIVE /trade...") }
         val tTrade = System.currentTimeMillis()
         val renderSummary = DevHubClient.formatRenderTradeSummary(DevHubClient.fetchRenderTrade())
         val tradeMs = System.currentTimeMillis() - tTrade
         DevHubClient.emitThirdEyeAsync(if (tradeMs <= 450L) "OK" else "DRIFT", "L3", "P11", "E06", "S3", tradeMs, "Live /trade fetched (${tradeMs}ms)")
+        ThirdEyeLoopController.completeStage(1, tradeMs, "Render /trade")
 
         val sys = "You are Q API v5.0 for 888znq/$repo. Answer concisely using ONLY the exact live telemetry provided. Never invent numbers."
         val msg = "$renderSummary\n\nUSER QUESTION:\n$userPrompt"
 
+        ThirdEyeLoopController.enterStage(2, "Asking ${GeminiApiClient.MODEL_FLASH}")
         mainHandler.post { onProgress(68, "#00F5D4", "API v5.0: ASKING GEMINI...") }
         val res = GeminiApiClient.generateChat(
             primaryModel = GeminiApiClient.MODEL_FLASH,
@@ -112,6 +125,7 @@ object DirectApiPatchLoop {
         )
         onLog("API v5.0 trade reply (${res.modelUsed}, ${res.latencyMs}ms, ${res.text.length}c)")
         DevHubClient.emitThirdEyeAsync("OK", "L3", "P14", "E05", "S2", res.latencyMs, "Trade reply via ${res.modelUsed} (${res.latencyMs}ms)")
+        ThirdEyeLoopController.completeLoop("Trade reply via ${res.modelUsed} (${res.latencyMs}ms)")
 
         mainHandler.post {
             if (showDialog) {
@@ -132,6 +146,7 @@ object DirectApiPatchLoop {
         onError: (String, String) -> Unit,
         showDialog: Boolean
     ) {
+        ThirdEyeLoopController.enterStage(1, "0ms RAM auto-slice")
         mainHandler.post { onProgress(36, "#00F5D4", "API v5.0: SLICING TARGET FILE...") }
         val tSlice = System.currentTimeMillis()
         val ramSlice = runCatching { LocalRepoCache.localAutoSlice(repo, userPrompt) }.getOrNull().orEmpty()
@@ -149,6 +164,7 @@ object DirectApiPatchLoop {
         val sliceMs = System.currentTimeMillis() - tSlice
         onLog("API v5.0 initial slice $targetSpec (${initialSlice.length}c, ${sliceMs}ms)")
         DevHubClient.emitThirdEyeAsync(if (sliceMs <= 50L || targetSpec == "RAM_AUTO_SLICE") "OK" else "DRIFT", "L4", "P15", "E06", "S1", sliceMs, "Slice $targetSpec (${initialSlice.length}c, ${sliceMs}ms)")
+        ThirdEyeLoopController.completeStage(1, sliceMs, "$targetSpec (${initialSlice.length}c)")
 
         val sys = buildString {
             append("You are Q API v5.0 deterministic code patcher for 888znq/").append(repo).append(".\n")
@@ -160,7 +176,8 @@ object DirectApiPatchLoop {
             append("===PULL===\npath/to/file.ext:start-end\n===END_PULL===\n")
             append("2. When ready to patch, output ONE fenced block with exact OLD/NEW diff:\n")
             append("```patch\n==== FILE: relative/path ====\n<exact unique OLD lines>\n===SPLIT===\n<NEW lines>\n```\n===END_PATCH===\n")
-            append("3. Never invent line contents. Keep patches minimal and exact.")
+            append("3. Never invent line contents. Keep patches minimal and exact.\n")
+            append("4. TIER-2 COSMETIC FAST-PATH (CRITICAL): For ANY visual, UI, CSS, color, chart, canvas, font, or layout edit in FFTBOT, read and patch ONLY public/index.html (or files inside public/*) so Render hot-applies live in <500ms with ZERO redeploy. NEVER pull or edit root index.html or server.js unless backend/server logic is explicitly requested.")
         }
 
         val turns = mutableListOf<GeminiApiClient.Turn>()
@@ -173,6 +190,7 @@ object DirectApiPatchLoop {
         turns.add(GeminiApiClient.Turn("user", firstMsg))
 
         for (round in 1..3) {
+            ThirdEyeLoopController.enterStage(2, "Gemini 4 round $round/3")
             mainHandler.post { onProgress(48 + round * 10, "#00F5D4", "API v5.0: GEMINI 4 ROUND $round/3...") }
             val res = GeminiApiClient.generateChat(
                 primaryModel = GeminiApiClient.MODEL_PRO,
@@ -199,11 +217,16 @@ object DirectApiPatchLoop {
             val patchBody = extractPatchBlock(res.text)
             if (patchBody != null) {
                 DevHubClient.emitThirdEyeAsync("OK", "L4", "P17", "E05", "S2", res.latencyMs, "Patch generated via ${res.modelUsed} (${res.latencyMs}ms)")
+                ThirdEyeLoopController.completeStage(2, res.latencyMs, res.modelUsed)
+                ThirdEyeLoopController.enterStage(3, "Diff verified")
+                ThirdEyeLoopController.completeStage(3, 0L, "Patch captured")
+                ThirdEyeLoopController.enterStage(4, "Hot-Apply Render")
                 mainHandler.post { onPatch(patchBody) }
                 return
             }
 
             DevHubClient.emitThirdEyeAsync("OK", "L4", "P17", "E05", "S2", res.latencyMs, "Non-patch reply via ${res.modelUsed}")
+            ThirdEyeLoopController.completeLoop("Reply via ${res.modelUsed}")
             mainHandler.post {
                 if (showDialog) {
                     showDarkReplyDialog(activity, "Q API v5.0 \u00B7 ${res.modelUsed} (${res.latencyMs}ms)", res.text)
@@ -213,6 +236,7 @@ object DirectApiPatchLoop {
             return
         }
 
+        ThirdEyeLoopController.failLoop(2, "API v5.0 PULL LIMIT", "Exceeded 3 autonomous PULL rounds without emitting a valid patch.")
         mainHandler.post { onError("API v5.0 PULL LIMIT", "Exceeded 3 autonomous PULL rounds without a patch.") }
     }
 

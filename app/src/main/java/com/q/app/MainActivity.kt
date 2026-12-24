@@ -87,10 +87,6 @@ class MainActivity : Activity() {
     private lateinit var splitterHandle: View
     private lateinit var urlInput: EditText
     private lateinit var loopFill: View
-    private lateinit var loopStatusBar: LinearLayout
-    private lateinit var loopStatusText: TextView
-    private lateinit var btnApplyLate: Button
-    private lateinit var btnDismissStatus: TextView
     private lateinit var barPrompt: EditText
     private lateinit var btnMic: Button
     private lateinit var btnPayload: Button
@@ -342,59 +338,6 @@ class MainActivity : Activity() {
 
         bottomPane.addView(urlBar)
 
-        // Compact Patch Watcher Telemetry & Late-Arrival Recovery Strip (hidden when idle)
-        loopStatusBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-            setBackgroundColor(Color.parseColor("#070B16"))
-            setPadding(px(8), px(2), px(6), px(2))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            )
-        }
-        loopStatusText = TextView(this).apply {
-            textSize = 10f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#00F5D4"))
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        btnApplyLate = Button(this).apply {
-            text = "APPLY PATCH"
-            isAllCaps = false
-            visibility = View.GONE
-            textSize = 9.5f
-            typeface = Typeface.DEFAULT_BOLD
-            setTextColor(Color.parseColor("#020617"))
-            background = roundedBg("#00F5D4", "#00F5D4", 6f)
-            minWidth = 0; minimumWidth = 0; minHeight = 0; minimumHeight = 0
-            setPadding(px(8), px(2), px(8), px(2))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                px(22)
-            ).apply { marginStart = px(6) }
-        }
-        btnDismissStatus = TextView(this).apply {
-            text = "\u2715"
-            visibility = View.GONE
-            textSize = 11f
-            setTextColor(Color.parseColor("#94A3B8"))
-            gravity = Gravity.CENTER
-            setPadding(px(6), 0, px(4), 0)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                px(22)
-            ).apply { marginStart = px(4) }
-        }
-        loopStatusBar.addView(loopStatusText)
-        loopStatusBar.addView(btnApplyLate)
-        loopStatusBar.addView(btnDismissStatus)
-        bottomPane.addView(loopStatusBar)
-
         // 3dp Thin Patching Loop Progress Strip
         val loopStrip = FrameLayout(this).apply {
             setBackgroundColor(Color.parseColor("#0B1120"))
@@ -536,11 +479,7 @@ class MainActivity : Activity() {
             barPrompt = barPrompt,
             btnPayload = btnPayload,
             dp = dp,
-            onFlash = { t, s, c -> flash(t, s, c) },
-            loopStatusBar = loopStatusBar,
-            loopStatusText = loopStatusText,
-            btnApplyLate = btnApplyLate,
-            btnDismissStatus = btnDismissStatus
+            onFlash = { t, s, c -> flash(t, s, c) }
         )
         HawkeyeEngine.attachActivity(this) { st, pending ->
             val hex = when {
@@ -573,19 +512,6 @@ class MainActivity : Activity() {
                                 barPrompt.setSelection(txt.length)
                                 btnPayload.performClick()
                             }
-                        }
-                        "watcher_status" -> {
-                            android.util.Log.i("QPatchWatcher", "DIAG " + PatchOrchestrator.getWatcherDiagnostics())
-                        }
-                        "sim_slow" -> {
-                            PatchOrchestrator.simulateSlowWarningForTest()
-                        }
-                        "sim_late_patch" -> {
-                            val raw = intent?.getStringExtra("patch").orEmpty()
-                            if (raw.isNotBlank()) PatchOrchestrator.simulateLatePatchForTest(raw, "adb-sim")
-                        }
-                        "apply_late" -> {
-                            PatchOrchestrator.applyPendingLatePatch()
                         }
                     }
                 }

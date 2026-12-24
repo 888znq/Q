@@ -181,38 +181,14 @@ class MainActivity : Activity() {
             }.start()
         }
 
-        // 5. Floating Draggable Gemini 4 Live Mic ON/OFF Icon Button (no text)
-        val micSize = px(52)
-        btnMic = TextView(this).apply {
-            text = ""
-            contentDescription = "Mic Off"
-            gravity = Gravity.CENTER
-            elevation = 14f * dp
-            layoutParams = FrameLayout.LayoutParams(
-                micSize,
-                micSize,
-                Gravity.BOTTOM or Gravity.END
-            ).apply {
-                marginEnd = px(14)
-                bottomMargin = px(28)
-            }
-        }
-        wireDraggableMic(btnMic)
-        root.addView(btnMic)
-
-        // 5B. Icon-Only Toggle Button Next to Mic (FFTBOT <-> AI Pane)
+                // 5. Docked Bottom-Bar Controls (AI/Bot Toggle + Gemini 4 Live Mic, aligned inside both panes' bottom bar)
+        val dockIconSize = px(32)
         btnPaneToggle = TextView(this).apply {
             text = ""
             contentDescription = "Switch to AI Pane"
             gravity = Gravity.CENTER
-            elevation = 14f * dp
-            layoutParams = FrameLayout.LayoutParams(
-                micSize,
-                micSize,
-                Gravity.BOTTOM or Gravity.END
-            ).apply {
-                marginEnd = px(74)
-                bottomMargin = px(28)
+            layoutParams = LinearLayout.LayoutParams(dockIconSize, dockIconSize).apply {
+                marginEnd = px(6)
             }
             setOnClickListener {
                 claudePane.setPaneVisible(!claudePane.isVisible())
@@ -222,8 +198,32 @@ class MainActivity : Activity() {
                 true
             }
         }
+        btnMic = TextView(this).apply {
+            text = ""
+            contentDescription = "Mic Off"
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dockIconSize, dockIconSize)
+            setOnClickListener { toggleGeminiVoice() }
+            setOnLongClickListener {
+                showQuickMenuDialog()
+                true
+            }
+        }
+        val bottomDock = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            elevation = 14f * dp
+            setPadding(px(4), 0, px(6), 0)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                px(38),
+                Gravity.BOTTOM or Gravity.END
+            )
+            addView(btnPaneToggle)
+            addView(btnMic)
+        }
         syncPaneToggleBtn(false)
-        root.addView(btnPaneToggle)
+        root.addView(bottomDock)
 
         // 6. Non-Blocking Top Flash Pill
         flashLayer = FrameLayout(this).apply {
@@ -576,108 +576,6 @@ class MainActivity : Activity() {
         btnMic.background = buildMicToggleDrawable(micMode)
     }
 
-    private fun syncPaneToggleBtn(claudeVisible: Boolean) {
-        if (!::btnPaneToggle.isInitialized) return
-        btnPaneToggle.text = ""
-        btnPaneToggle.contentDescription = if (claudeVisible) "Switch to Trading Bot" else "Switch to AI Pane"
-        btnPaneToggle.background = buildPaneToggleDrawable(claudeVisible)
-        val targetBottom = if (claudeVisible) px(122) else px(28)
-        (btnPaneToggle.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-            if (lp.bottomMargin != targetBottom) {
-                lp.bottomMargin = targetBottom
-                btnPaneToggle.layoutParams = lp
-            }
-        }
-        if (::btnMic.isInitialized) {
-            (btnMic.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
-                if (lp.bottomMargin != targetBottom) {
-                    lp.bottomMargin = targetBottom
-                    btnMic.layoutParams = lp
-                }
-            }
-        }
-    }
-
-    private fun buildPaneToggleDrawable(aiVisible: Boolean): android.graphics.drawable.Drawable {
-        val density = dp
-        return object : android.graphics.drawable.Drawable() {
-            private val fillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                style = android.graphics.Paint.Style.FILL
-                color = Color.parseColor("#DD050814")
-            }
-            private val ringPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                style = android.graphics.Paint.Style.STROKE
-                strokeWidth = 1.6f * density
-                color = Color.parseColor(if (aiVisible) "#10B981" else "#A855F7")
-            }
-            private val iconPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                style = android.graphics.Paint.Style.FILL
-                color = Color.parseColor(if (aiVisible) "#10B981" else "#E2E8F0")
-            }
-            private val accentPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                style = android.graphics.Paint.Style.STROKE
-                strokeWidth = 1.8f * density
-                strokeCap = android.graphics.Paint.Cap.ROUND
-                color = Color.parseColor(if (aiVisible) "#10B981" else "#00F5D4")
-            }
-
-            override fun draw(canvas: android.graphics.Canvas) {
-                val b = bounds
-                val cx = b.exactCenterX()
-                val cy = b.exactCenterY()
-                val r = (minOf(b.width(), b.height()) / 2f) - (1.2f * density)
-                canvas.drawCircle(cx, cy, r, fillPaint)
-                canvas.drawCircle(cx, cy, r, ringPaint)
-
-                if (aiVisible) {
-                    // Trading candlestick icon (tap to return to FFTBOT)
-                    val s = r * 0.48f
-                    // Left candle
-                    val x1 = cx - s * 0.72f
-                    canvas.drawLine(x1, cy - s * 0.75f, x1, cy + s * 0.85f, accentPaint)
-                    canvas.drawRoundRect(x1 - 2.3f * density, cy - s * 0.25f, x1 + 2.3f * density, cy + s * 0.45f, 1.5f * density, 1.5f * density, iconPaint)
-                    // Middle candle
-                    val x2 = cx
-                    canvas.drawLine(x2, cy - s * 0.95f, x2, cy + s * 0.65f, accentPaint)
-                    canvas.drawRoundRect(x2 - 2.3f * density, cy - s * 0.55f, x2 + 2.3f * density, cy + s * 0.20f, 1.5f * density, 1.5f * density, iconPaint)
-                    // Right candle
-                    val x3 = cx + s * 0.72f
-                    canvas.drawLine(x3, cy - s * 0.65f, x3, cy + s * 0.90f, accentPaint)
-                    canvas.drawRoundRect(x3 - 2.3f * density, cy - s * 0.35f, x3 + 2.3f * density, cy + s * 0.50f, 1.5f * density, 1.5f * density, iconPaint)
-                } else {
-                    // AI 4-point sparkle icon (tap to open AI pane)
-                    val s = r * 0.52f
-                    val inner = s * 0.26f
-                    val path = android.graphics.Path().apply {
-                        moveTo(cx, cy - s)
-                        quadTo(cx + inner * 0.3f, cy - inner * 0.3f, cx + s, cy)
-                        quadTo(cx + inner * 0.3f, cy + inner * 0.3f, cx, cy + s)
-                        quadTo(cx - inner * 0.3f, cy + inner * 0.3f, cx - s, cy)
-                        quadTo(cx - inner * 0.3f, cy - inner * 0.3f, cx, cy - s)
-                        close()
-                    }
-                    canvas.drawPath(path, iconPaint)
-                    val dotPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
-                        style = android.graphics.Paint.Style.FILL
-                        color = Color.parseColor("#00F5D4")
-                    }
-                    canvas.drawCircle(cx + s * 0.68f, cy - s * 0.68f, 2.2f * density, dotPaint)
-                }
-            }
-
-            override fun setAlpha(alpha: Int) {
-                fillPaint.alpha = alpha; ringPaint.alpha = alpha; iconPaint.alpha = alpha; accentPaint.alpha = alpha
-            }
-
-            override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
-                fillPaint.colorFilter = colorFilter; ringPaint.colorFilter = colorFilter; iconPaint.colorFilter = colorFilter; accentPaint.colorFilter = colorFilter
-            }
-
-            @Deprecated("Deprecated in Java")
-            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
-        }
-    }
-
     private fun buildMicToggleDrawable(active: Boolean): android.graphics.drawable.Drawable {
         val d = dp
         return object : android.graphics.drawable.Drawable() {
@@ -758,6 +656,109 @@ class MainActivity : Activity() {
         }
     }
 
+    private fun syncPaneToggleBtn(claudeVisible: Boolean) {
+        if (!::btnPaneToggle.isInitialized) return
+        btnPaneToggle.text = ""
+        btnPaneToggle.contentDescription = if (claudeVisible) "Switch to Trading Bot" else "Switch to AI Pane"
+        btnPaneToggle.background = buildPaneToggleDrawable(claudeVisible)
+    }
+
+    private fun buildPaneToggleDrawable(aiVisible: Boolean): android.graphics.drawable.Drawable {
+        val density = dp
+        return object : android.graphics.drawable.Drawable() {
+            private val fillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.FILL
+                color = Color.parseColor("#E6050814")
+            }
+            private val ringPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = 1.4f * density
+                color = Color.parseColor(if (aiVisible) "#10B981" else "#A855F7")
+            }
+            private val iconFillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.FILL
+                color = Color.parseColor(if (aiVisible) "#10B981" else "#00F5D4")
+            }
+            private val iconStrokePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = 1.4f * density
+                strokeCap = android.graphics.Paint.Cap.ROUND
+                strokeJoin = android.graphics.Paint.Join.ROUND
+                color = Color.parseColor(if (aiVisible) "#10B981" else "#E2E8F0")
+            }
+            private val pinPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = 1.25f * density
+                strokeCap = android.graphics.Paint.Cap.ROUND
+                color = Color.parseColor("#94A3B8")
+            }
+
+            override fun draw(canvas: android.graphics.Canvas) {
+                val b = bounds
+                val cx = b.exactCenterX()
+                val cy = b.exactCenterY()
+                val r = (minOf(b.width(), b.height()) / 2f) - (1.0f * density)
+                canvas.drawCircle(cx, cy, r, fillPaint)
+                canvas.drawCircle(cx, cy, r, ringPaint)
+
+                if (aiVisible) {
+                    // Trading candlestick icon (tap to return to FFTBOT)
+                    val s = r * 0.50f
+                    val bw = 1.65f * density
+                    val rad = 1.0f * density
+                    val x1 = cx - s * 0.72f
+                    canvas.drawLine(x1, cy - s * 0.75f, x1, cy + s * 0.85f, iconStrokePaint)
+                    canvas.drawRoundRect(x1 - bw, cy - s * 0.22f, x1 + bw, cy + s * 0.44f, rad, rad, iconFillPaint)
+
+                    val x2 = cx
+                    canvas.drawLine(x2, cy - s * 0.92f, x2, cy + s * 0.65f, iconStrokePaint)
+                    canvas.drawRoundRect(x2 - bw, cy - s * 0.52f, x2 + bw, cy + s * 0.18f, rad, rad, iconFillPaint)
+
+                    val x3 = cx + s * 0.72f
+                    canvas.drawLine(x3, cy - s * 0.65f, x3, cy + s * 0.88f, iconStrokePaint)
+                    canvas.drawRoundRect(x3 - bw, cy - s * 0.32f, x3 + bw, cy + s * 0.48f, rad, rad, iconFillPaint)
+                } else {
+                    // Generic company-agnostic AI microchip icon (tap to open AI pane)
+                    val s = r * 0.36f
+                    val pin = r * 0.22f
+                    val off = s * 0.45f
+                    val core = s * 0.42f
+                    // Top & bottom pins
+                    canvas.drawLine(cx - off, cy - s, cx - off, cy - s - pin, pinPaint)
+                    canvas.drawLine(cx + off, cy - s, cx + off, cy - s - pin, pinPaint)
+                    canvas.drawLine(cx - off, cy + s, cx - off, cy + s + pin, pinPaint)
+                    canvas.drawLine(cx + off, cy + s, cx + off, cy + s + pin, pinPaint)
+                    // Left & right pins
+                    canvas.drawLine(cx - s, cy - off, cx - s - pin, cy - off, pinPaint)
+                    canvas.drawLine(cx - s, cy + off, cx - s - pin, cy + off, pinPaint)
+                    canvas.drawLine(cx + s, cy - off, cx + s + pin, cy - off, pinPaint)
+                    canvas.drawLine(cx + s, cy + off, cx + s + pin, cy + off, pinPaint)
+                    // Chip frame + glowing neural core
+                    canvas.drawRoundRect(cx - s, cy - s, cx + s, cy + s, 2.0f * density, 2.0f * density, iconStrokePaint)
+                    canvas.drawRoundRect(cx - core, cy - core, cx + core, cy + core, 1.0f * density, 1.0f * density, iconFillPaint)
+                }
+            }
+
+            override fun setAlpha(alpha: Int) {
+                fillPaint.alpha = alpha
+                ringPaint.alpha = alpha
+                iconFillPaint.alpha = alpha
+                iconStrokePaint.alpha = alpha
+                pinPaint.alpha = alpha
+            }
+
+            override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+                fillPaint.colorFilter = colorFilter
+                ringPaint.colorFilter = colorFilter
+                iconFillPaint.colorFilter = colorFilter
+                iconStrokePaint.colorFilter = colorFilter
+                pinPaint.colorFilter = colorFilter
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        }
+    }
     private fun showQuickMenuDialog() {
         val aiName = PatchOrchestrator.activeAiLabel()
         val modeLabel = if (PatchOrchestrator.isUsingClaudePane()) "AI Pane ($aiName)" else "Direct Gemini API"
@@ -917,6 +918,12 @@ class MainActivity : Activity() {
             if (isPointInTickChart(wv, mx, my)) return true
         }
         return false
+    }
+
+    private fun injectBottomBarDockPadding(wv: WebView) {
+        val padPx = ((82f * 100f) / topZoomPct.coerceAtLeast(40)).toInt().coerceIn(48, 220)
+        val js = "(function(){try{var s=document.getElementById('q-dock-pad');if(!s){s=document.createElement('style');s.id='q-dock-pad';(document.head||document.documentElement).appendChild(s);}s.textContent='#tradePill{box-sizing:border-box!important;padding-right:${padPx}px!important;}';}catch(e){}})();"
+        wv.evaluateJavascript(js, null)
     }
 
     private fun injectTickChartZoneTracker(wv: WebView) {
@@ -1138,7 +1145,11 @@ class MainActivity : Activity() {
                 CookieManager.getInstance().flush()
                 if (view != null) {
                     injectTickChartZoneTracker(view)
-                    mainHandler.postDelayed({ injectTickChartZoneTracker(view) }, 800L)
+                    injectBottomBarDockPadding(view)
+                    mainHandler.postDelayed({
+                        injectTickChartZoneTracker(view)
+                        injectBottomBarDockPadding(view)
+                    }, 800L)
                 }
                 if (topZoomPct != 100) {
                     applyReflowZoom(topZoomPct, persist = false, notifyResize = true)

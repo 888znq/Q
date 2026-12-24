@@ -106,10 +106,11 @@ class QMiniClaudePane(
 
         val bottomBar = LinearLayout(activity).apply {
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(px(8), px(4), px(8), px(6))
+            minimumHeight = px(38)
+            setPadding(px(6), px(4), px(82), px(4))
             setBackgroundColor(Color.parseColor("#0B1020"))
-            addView(urlBar, LinearLayout.LayoutParams(0, px(34), 1f).apply {
-                marginEnd = px(4)
+            addView(urlBar, LinearLayout.LayoutParams(0, px(30), 1f).apply {
+                marginEnd = px(2)
             })
             addView(iconBtn("\u27A4", "Go") { go() })
             addView(iconBtn("\u21BB", "Reload") { current?.reload() })

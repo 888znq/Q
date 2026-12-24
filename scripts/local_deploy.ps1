@@ -33,6 +33,11 @@ if ($BuildOnly) { return }
 Write-Host "=== Installing over USB (preserving logins) ===" -ForegroundColor Cyan
 & adb install -r $apk
 if ($LASTEXITCODE -ne 0) { throw "adb install failed (exit $LASTEXITCODE)" }
+Write-Host "=== Re-verifying Accessibility + Overlay + All Permissions ===" -ForegroundColor Cyan
+$grantScript = Join-Path $PSScriptRoot "adb_grant_all.ps1"
+if (Test-Path $grantScript) {
+    try { & $grantScript -Serial "" } catch { Write-Host "Permission grant warning: $($_.Exception.Message)" -ForegroundColor Yellow }
+}
 & adb shell am force-stop com.q.app
 & adb shell am start -n com.q.app/.PermGateActivity
 Write-Host "=== DONE: Installed versionCode=$nextVc ===" -ForegroundColor Green

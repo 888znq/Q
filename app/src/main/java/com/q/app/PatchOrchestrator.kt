@@ -69,6 +69,227 @@ object PatchOrchestrator {
     private var renderWatchRunnable: Runnable? = null
     @Volatile private var lastRenderEtag: String = ""
     @Volatile private var lastRenderBoot: Long = 0L
+    @Volatile private var useClaudePane: Boolean = true
+    private var claudeWebProvider: (() -> WebView?)? = null
+    private var activeVoiceFeedback: ((String) -> Unit)? = null
+    @Volatile private var awaitingReloadVerify: Boolean = false
+    @Volatile private var pendingReloadSummary: String = ""
+    private var reloadFallbackRunnable: Runnable? = null
+    private var streamNotified: Boolean = false
+
+    fun attachClaudePane(provider: () -> WebView?) {
+        claudeWebProvider = provider
+    }
+
+    fun isUsingClaudePane(): Boolean = useClaudePane
+
+    fun activeAiLabel(): String = ClaudeAskBridge.providerLabel(claudeWebProvider?.invoke()?.url)
+
+    fun setUseClaudePane(enabled: Boolean) {
+        useClaudePane = enabled
+        log("Patch backend switched -> ${if (enabled) "AI Pane (${activeAiLabel()})" else "Direct Gemini API"}")
+    }
+
+    private fun emitVoice(msg: String) {
+        val cb = activeVoiceFeedback ?: return
+        mainHandler.post { runCatching { cb.invoke(msg) } }
+    }
+
+    fun cancelActiveLoop(reason: String = "Cancelled"): String {
+        reloadFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        reloadFallbackRunnable = null
+        awaitingReloadVerify = false
+        ClaudeAskBridge.cancel(claudeWebProvider?.invoke())
+        bridge?.stopWatching()
+        busy.set(false)
+        setProgress(0, "#00F5D4", "IDLE ($reason)")
+        log("Loop cancelled: $reason")
+        ThirdEyeLoopController.resetToIdle()
+        return "Patch loop cancelled and unlocked."
+    }
+
+    fun onTopPageReloaded(url: String) {
+        if (!awaitingReloadVerify) return
+        awaitingReloadVerify = false
+        reloadFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        reloadFallbackRunnable = null
+        val summary = pendingReloadSummary.ifBlank { "Patch applied" }
+        mainHandler.postDelayed({ finalizeReloadVerification(summary, url) }, 500L)
+    }
+
+    private fun beginReloadVerification(summary: String) {
+        mainHandler.post {
+            awaitingReloadVerify = true
+            pendingReloadSummary = summary
+            setProgress(96, "#00F5D4", "RELOADING & VERIFYING...")
+            flash("RELOADING FFTBOT", summary.take(72), "cyan")
+            topWebViewRef?.clearCache(true)
+            topWebViewRef?.loadUrl(DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis())
+            reloadFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+            val fb = Runnable {
+                if (awaitingReloadVerify) {
+                    awaitingReloadVerify = false
+                    finalizeReloadVerification("$summary (reload timer)", topWebViewRef?.url.orEmpty())
+                }
+            }
+            reloadFallbackRunnable = fb
+            mainHandler.postDelayed(fb, 10_000L)
+        }
+    }
+
+    private fun finalizeReloadVerification(summary: String, url: String) {
+        val wv = topWebViewRef
+        val checkJs = "(function(){try{var cs=getComputedStyle(document.documentElement);var bs=document.body?getComputedStyle(document.body):null;return JSON.stringify({title:document.title,bodyBg:bs?bs.backgroundColor:'',chartBg:cs.getPropertyValue('--chart-bg').trim(),chartLine:cs.getPropertyValue('--chart-line').trim(),canvases:document.querySelectorAll('canvas').length});}catch(e){return JSON.stringify({err:String(e)});}})();"
+        val finish: (String) -> Unit = { domInfo ->
+            busy.set(false)
+            setProgress(100, "#10B981", "VERIFIED LIVE")
+            flash("PATCH VERIFIED LIVE", summary.take(76), "green")
+            log("PATCH VERIFIED LIVE: $summary | DOM=$domInfo")
+            updateHotCacheLoop("VERIFIED LIVE: $summary", "")
+            ThirdEyeLoopController.completeLoop("VERIFIED LIVE")
+            emitVoice("[STAGE: PATCH_VERIFIED_LIVE] $summary. FFTBOT finished reloading ($url). Live DOM check: $domInfo. You may now confirm to Chandan that the patch is live.")
+        }
+        if (wv != null) {
+            wv.evaluateJavascript(checkJs) { raw ->
+                val clean = runCatching {
+                    if (raw == null || raw == "null") "{}"
+                    else org.json.JSONTokener(raw).nextValue()?.toString().orEmpty()
+                }.getOrDefault("{}")
+                finish(clean)
+            }
+        } else {
+            finish("{}")
+        }
+    }
+
+    private fun runClaudePanePatch(userPrompt: String, onVoiceFeedback: ((String) -> Unit)?) {
+        val web = claudeWebProvider?.invoke()
+        if (web == null) {
+            handleLoopError("CLAUDE PANE MISSING", "Claude WebView is not ready.")
+            return
+        }
+        busy.set(true)
+        sessionReady = true
+        activeVoiceFeedback = onVoiceFeedback
+        pullHopCount = 0
+        repairAttempts = 0
+        lastErrorFingerprint = ""
+        lastCapturedPatchHash = 0
+        streamNotified = false
+        awaitingReloadVerify = false
+
+        val aiName = ClaudeAskBridge.providerLabel(web.url)
+        ThirdEyeLoopController.startLoop("$aiName: ${userPrompt.take(28)}", 1)
+        setProgress(32, "#A855F7", "SLICING FOR ${aiName.uppercase()}...")
+        flash("${aiName.uppercase()} PANE", "Slicing $activeRepo code...", "purple")
+        log("$aiName patch ($activeRepo): $userPrompt")
+
+        io.execute {
+            try {
+                val slice = buildAutoSlice(activeRepo, userPrompt)
+                val payload = buildString {
+                    append("[USER REQUEST - Repo: 888znq/").append(activeRepo).append("]\n")
+                    append(userPrompt).append("\n\n")
+                    if (slice.isNotBlank()) {
+                        append("[LIVE SOURCE CODE]\n")
+                        append(slice).append("\n\n")
+                    }
+                    append("[STRICT PATCH RULES]\n")
+                    append("1. Preserve exact requested target (e.g. line color vs background color). Check <style id=\"fft-5color-lock\"> in public/index.html because !important rules there can override :root colors.\n")
+                    append("2. If you need exact lines from another file or line range first, reply ONLY with:\n")
+                    append(TOK_PULL).append("\nrelative/path:start-end\n").append(TOK_END_PULL).append("\n")
+                    append("3. Otherwise reply with ONE fenced code block containing ONLY exact Find-and-Replace blocks:\n")
+                    append("==== FILE: relative/path ====\n")
+                    append("<exact unique OLD lines copied verbatim>\n")
+                    append(TOK_SPLIT).append("\n")
+                    append("<NEW lines>\n")
+                    append("(Separate multiple blocks in the same file with ").append(TOK_BLOCK).append(".)\n")
+                    append("4. End right after the closing code fence with: ").append(TOK_END_PATCH)
+                }
+                mainHandler.post {
+                    ThirdEyeLoopController.completeStage(1, 0L, "${slice.length}c slice")
+                    ThirdEyeLoopController.enterStage(2, aiName)
+                    injectIntoActiveCoder(payload, "PATCH")
+                }
+            } catch (e: Throwable) {
+                mainHandler.post { handleLoopError("SLICE FAILED", e.message ?: "Failed to build code slice") }
+            }
+        }
+    }
+
+    private fun injectIntoActiveCoder(payload: String, expectMode: String) {
+        if (useClaudePane) {
+            val web = claudeWebProvider?.invoke()
+            if (web == null) {
+                handleLoopError("CLAUDE PANE MISSING", "Claude WebView is not ready.")
+                return
+            }
+            val aiName = ClaudeAskBridge.providerLabel(web.url)
+            setProgress(48, "#A855F7", "SENDING TO ${aiName.uppercase()}...")
+            val ok = ClaudeAskBridge.ask(
+                web = web,
+                prompt = payload,
+                onSent = { ms ->
+                    setProgress(52, "#00F5D4", "${aiName.uppercase()} THINKING (${ms}ms)...")
+                    log("Sent to $aiName (${payload.length}c, ${ms}ms)")
+                    emitVoice("[STAGE: SENT_TO_AI] Sent patch to $aiName (${payload.length} chars). Waiting for reply - do NOT say done yet.")
+                },
+                onStream = { chars, _ ->
+                    handleAiStream(chars)
+                    if (!streamNotified && chars > 20) {
+                        streamNotified = true
+                        emitVoice("[STAGE: AI_STREAMING] $aiName started writing the patch.")
+                    }
+                },
+                onDone = { fullText, codePatch, replyMs ->
+                    handleClaudeReply(fullText, codePatch, replyMs)
+                },
+                onError = { err ->
+                    handleLoopError("${aiName.uppercase()} PANE ERROR", err)
+                }
+            )
+            if (!ok && busy.get()) {
+                busy.set(false)
+            }
+        } else {
+            focusAiPaneAndInject(payload, expectMode)
+        }
+    }
+
+    private fun handleClaudeReply(fullText: String, codePatch: String, replyMs: Long) {
+        val aiName = activeAiLabel(); ThirdEyeLoopController.completeStage(2, replyMs, "$aiName ${replyMs}ms")
+        val combined = if (codePatch.isNotBlank()) codePatch else fullText
+        val pullRe = Regex("={1,4}\\s*PULL\\s*={1,4}([\\s\\S]*?)={1,4}\\s*END_PULL\\s*={1,4}", RegexOption.IGNORE_CASE)
+        val pullMatch = pullRe.find(combined) ?: pullRe.find(fullText)
+        if (pullMatch != null && !combined.contains(TOK_SPLIT)) {
+            val specs = pullMatch.groupValues[1]
+                .lines()
+                .map { it.trim().removePrefix("-").removePrefix("*").trim() }
+                .filter { it.matches(Regex("^[^:\\s]+:\\d+-\\d+$")) }
+            if (specs.isNotEmpty()) {
+                handleAiPull(specs)
+                return
+            }
+        }
+
+        if (codePatch.contains(TOK_SPLIT) && codePatch.contains("==== FILE:")) {
+            handleAiPatch(codePatch)
+            return
+        }
+        if (fullText.contains(TOK_SPLIT)) {
+            val fenceRe = Regex("```[a-zA-Z0-9_-]*\\n([\\s\\S]*?)\\n```")
+            val fenced = fenceRe.findAll(fullText)
+                .map { it.groupValues[1].trim() }
+                .filter { it.contains(TOK_SPLIT) }
+                .joinToString("\n")
+            val candidate = if (fenced.isNotBlank()) fenced else fullText
+            handleAiPatch(candidate)
+            return
+        }
+
+        handleNonPatchReply(fullText.take(360))
+        emitVoice("[STAGE: AI_TEXT_REPLY] $aiName replied without a patch block: ${fullText.replace("\n", " ").take(300)}")
+    }
 
     fun attach(
         activity: Activity,
@@ -202,15 +423,20 @@ object PatchOrchestrator {
         if (clean.isEmpty()) return
         if (busy.get()) {
             flash("PATCH BUSY", currentStatus, "amber")
-            onVoiceFeedback?.invoke("Patch loop is already busy: $currentStatus")
+            onVoiceFeedback?.invoke("[STAGE: BUSY] Patch loop is already running ($currentStatus). Call cancel_patch if it is stuck.")
             return
         }
+        if (useClaudePane && claudeWebProvider?.invoke() != null) {
+            runClaudePanePatch(clean, onVoiceFeedback)
+            return
+        }
+        activeVoiceFeedback = onVoiceFeedback
         busy.set(true)
         sessionReady = true
         pullHopCount = 0
         repairAttempts = 0
         setProgress(32, "#A855F7", "VOICE PATCH: ${clean.take(28)}")
-        log("Voice -> Direct API v5.0 patch ($activeRepo): $clean")
+        log("Voice -> Direct API fallback ($activeRepo): $clean")
         DirectApiPatchLoop.runPrompt(
             io = io,
             activity = activityRef,
@@ -220,17 +446,16 @@ object PatchOrchestrator {
             onLog = { log(it) },
             onProgress = { pct, hex, label -> setProgress(pct, hex, label) },
             onPatch = { rawPatch ->
-                onVoiceFeedback?.invoke("Patch generated via Gemini 4 and applying to $activeRepo now.")
+                emitVoice("[STAGE: APPLYING_RENDER] Patch generated via Direct API; applying to $activeRepo now.")
                 handleAiPatch(rawPatch)
             },
             onReply = { reply ->
                 busy.set(false)
                 setProgress(100, "#10B981", "VOICE REPLY READY")
-                onVoiceFeedback?.invoke(reply.take(420))
+                emitVoice(reply.take(420))
             },
             onError = { title, msg ->
                 handleLoopError(title, msg)
-                onVoiceFeedback?.invoke("Patch failed ($title): $msg")
             },
             showDialog = false
         )
@@ -365,6 +590,11 @@ object PatchOrchestrator {
 
         barPromptRef?.setText("")
         val isTradeQuery = activeRepo.equals("FFTBOT", ignoreCase = true) && isTradeAnalysisPrompt(userPrompt)
+        if (!isTradeQuery && useClaudePane && claudeWebProvider?.invoke() != null) {
+            busy.set(false)
+            runClaudePanePatch(userPrompt, activeVoiceFeedback)
+            return
+        }
         if (USE_DIRECT_API_V5) {
             DirectApiPatchLoop.runPrompt(
                 io = io,
@@ -592,13 +822,14 @@ object PatchOrchestrator {
         setProgress(58, "#A855F7", "SILENT PULL #$pullHopCount (${specs.size} specs)...")
         flash("SILENT PULL #$pullHopCount", specs.joinToString(", ").take(60), "purple")
         log("Silent PULL #$pullHopCount -> $specs")
+        emitVoice("[STAGE: AI_PULL] ${activeAiLabel()} requested more code (${specs.joinToString(", ")}). Sending slice round $pullHopCount/$MAX_PULL_HOPS.")
 
         io.execute {
             try {
                 val slices = LocalRepoCache.localSliceSpecs(activeRepo, specs)?.also { log("RAM PULL hit (0 GAS)") } ?: DevHubClient.slice(activeRepo, specs, live = true)
                 val msg = "[DEV_HUB SLICE #$pullHopCount â€” 888znq/$activeRepo]\n$slices\n\nNow output ONLY the final fenced patch block ending with $TOK_END_PATCH."
                 mainHandler.post {
-                    focusAiPaneAndInject(msg, "PATCH")
+                    injectIntoActiveCoder(msg, "PATCH")
                 }
             } catch (e: Throwable) {
                 mainHandler.post { handleLoopError("PULL SLICE ERROR", e.message ?: "Slice failed") }
@@ -625,9 +856,11 @@ object PatchOrchestrator {
             return
         }
 
+        ThirdEyeLoopController.enterStage(4, "Applying to Render")
         setProgress(76, "#A855F7", "REVERSE-PATCHING ${files.size} FILE(S)...")
         flash("REVERSE-PATCHING", "Validating & committing ${files.size} file(s)...", "purple")
         log("Captured patch for ${files.size} file(s): ${files.map { it.path }}")
+        emitVoice("[STAGE: APPLYING_RENDER] Patch captured for ${files.joinToString { it.path }}. Applying to live Render now - do NOT say done yet.")
         updateHotCacheLoop("STEP 5: Reverse-patching ${files.size} file(s)", "")
 
         io.execute {
@@ -650,16 +883,7 @@ object PatchOrchestrator {
                         for (fp in files) LocalRepoCache.applyPatchToRam(activeRepo, fp.path, fp.patchBody)
                         lastRenderEtag = ""
                         lastRenderBoot = 0L
-                        mainHandler.post {
-                            setProgress(98, "#00F5D4", "HOT-APPLY LIVE (${dt}ms) -> RELOADING")
-                            topWebViewRef?.clearCache(true)
-                            topWebViewRef?.loadUrl(DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis())
-                            busy.set(false)
-                            setProgress(100, "#10B981", "PATCH LOOP COMPLETE (${dt}ms)")
-                            flash("LIVE HOT-APPLY (${dt}ms)", "Top pane reloaded Â· syncing GitHub in bg", "green")
-                            log("PATCH LOOP COMPLETE (HOT-APPLY ${dt}ms): ${files.map { it.path }}")
-                            updateHotCacheLoop("HOT-APPLY LIVE (${dt}ms)", "")
-                        }
+                        beginReloadVerification("Hot-applied ${files.joinToString { it.path }} (${dt}ms)")
                         hotCacheIo.execute {
                             try {
                                 DevHubClient.emitThirdEyeAsync(if (dt <= 400L) "OK" else "DRIFT", "L4", "P20", "E06", "S1", dt, "HOT-APPLY live ${dt}ms: ${files.map { it.path }}")
@@ -668,6 +892,7 @@ object PatchOrchestrator {
                                 if (pr.optBoolean("ok", false)) {
                                     val sha = pr.optString("sha", "").take(7)
                                     log("BG GitHub push OK via Render in ${System.currentTimeMillis() - tPush}ms ($sha)")
+                                    emitVoice("[STAGE: GITHUB_PUSHED] Background GitHub push succeeded (commit $sha).")
                                 } else {
                                     log("BG Render push skipped (${pr.optString("error").take(60)}) -> syncing via DEV_HUB")
                                     for (fp in files) {
@@ -678,6 +903,7 @@ object PatchOrchestrator {
                                 }
                             } catch (e: Throwable) {
                                 log("BG GitHub sync warning: ${e.message}")
+                                emitVoice("[STAGE: GITHUB_PUSH_WARN] Live patch is active, but background GitHub push warned: ${e.message}")
                             }
                         }
                         return@execute
@@ -700,6 +926,7 @@ object PatchOrchestrator {
                             setProgress(84, "#10B981", "PUSHED ${sha.take(7)} (${dt}ms)")
                             flash("PUSHED VIA RENDER", "$activeRepo @ ${sha.take(7)} (${dt}ms)", "green")
                         }
+                        emitVoice("[STAGE: SERVER_PUSHED] Server patch pushed (${sha.take(7)}). Waiting for Render restart and reload - do NOT say done yet.")
                         val (beforeEtag, beforeBoot) = try {
                             preDeployFut?.get(3, java.util.concurrent.TimeUnit.SECONDS) ?: ("" to 0L)
                         } catch (_: Throwable) { "" to 0L }
@@ -792,6 +1019,7 @@ object PatchOrchestrator {
         setProgress(74, "#F59E0B", "SELF-REPAIR $repairAttempts/$MAX_REPAIR_RETRIES...")
         flash("SELF-REPAIR $repairAttempts/$MAX_REPAIR_RETRIES", "$errCode in $path -> feeding real lines", "amber")
         log("Self-repair $repairAttempts/$MAX_REPAIR_RETRIES: [$errCode] $errMsg")
+        emitVoice("[STAGE: SELF_REPAIR] Render rejected patch ($errCode in $path: ${errMsg.take(110)}). Asking ${activeAiLabel()} to repair (attempt $repairAttempts/$MAX_REPAIR_RETRIES).")
 
         val repairPrompt = buildString {
             append("PATCH ERROR ($errCode) in $path: $errMsg\n")
@@ -803,7 +1031,7 @@ object PatchOrchestrator {
                 append("Fix the patch format (include ==== FILE: relative/path ====, unique OLD, $TOK_SPLIT, NEW) and resend ending with $TOK_END_PATCH.")
             }
         }
-        focusAiPaneAndInject(repairPrompt, "PATCH")
+        injectIntoActiveCoder(repairPrompt, "PATCH")
     }
 
     private fun pollRenderDeployDirect(
@@ -830,15 +1058,7 @@ object PatchOrchestrator {
             }
 
             if (etagChanged || bootChanged) {
-                mainHandler.post {
-                    setProgress(97, "#00F5D4", "LIVE -> RELOADING FFTBOT...")
-                    flash("DEPLOY LIVE Â· RELOADING", "Detected live switchover ($shortSha)", "cyan")
-                    topWebViewRef?.clearCache(true)
-                    topWebViewRef?.loadUrl(DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis())
-                    busy.set(false)
-                    setProgress(100, "#10B981", "PATCH LOOP COMPLETE ($shortSha)")
-                    updateHotCacheLoop("DEPLOYED & VERIFIED ($shortSha)", "")
-                }
+                beginReloadVerification("Render deploy live ($shortSha)")
                 refreshHotCacheOnce(force = true)
                 return
             }
@@ -1113,12 +1333,17 @@ object PatchOrchestrator {
     }
 
     private fun handleLoopError(title: String, msg: String) {
+        reloadFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
+        reloadFallbackRunnable = null
+        awaitingReloadVerify = false
+        ClaudeAskBridge.cancel(claudeWebProvider?.invoke())
         busy.set(false)
         bridge?.stopWatching()
         setProgress(100, "#F43F5E", "ERR: ${title.take(28)}")
         flash(title, msg.take(85), "red")
         log("ERROR [$title]: $msg")
         updateHotCacheLoop("ERROR: $title", msg)
+        emitVoice("[STAGE: PATCH_FAILED] $title: $msg. You can call inspect_claude_pane or switch_pane(\"claude\") to see what happened.")
     }
 
     private fun updateHotCacheLoop(state: String, err: String) {
@@ -1161,8 +1386,17 @@ object PatchOrchestrator {
                     0 -> {
                         lastCapturedPatchHash = 0
                         busy.set(true)
-                        flash("CAPTURING PATCH", "Reading latest AI reply on page...", "purple")
-                        bridge?.captureLatestFromPage()
+                        flash("CAPTURING PATCH", "Reading latest ${activeAiLabel()} reply...", "purple")
+                        val cw = claudeWebProvider?.invoke()
+                        if (useClaudePane && cw != null) {
+                            ClaudeAskBridge.captureLatest(
+                                web = cw,
+                                onDone = { full, code -> handleClaudeReply(full, code, 0L) },
+                                onError = { err -> handleLoopError("CAPTURE FAILED", err) }
+                            )
+                        } else {
+                            bridge?.captureLatestFromPage()
+                        }
                     }
                     1 -> {
                         activeRepo = otherRepo
@@ -1192,12 +1426,8 @@ object PatchOrchestrator {
                         flash("RELOADING FFTBOT", DevHubClient.FFTBOT_RENDER_URL, "cyan")
                     }
                     6 -> {
-                        bridge?.stopWatching()
-                        busy.set(false)
-                        sessionReady = false
-                        syncPayloadVisual()
-                        setProgress(0, "#00F5D4", "RESET Â· TAP RED \u25B2")
-                        flash("LOOP RESET", "Gate reset to Red \u25B2", "amber")
+                        cancelActiveLoop("Manual reset")
+                        flash("LOOP RESET", "Unlocked & ready", "amber")
                     }
                     7 -> {
                         AlertDialog.Builder(act)

@@ -40,7 +40,10 @@ class GeminiLiveVoice(
     private val onCaptureWebDom: () -> String,
     private val onStatus: (title: String, sub: String, tone: String) -> Unit,
     private val onStateChanged: (active: Boolean) -> Unit,
-    private val context: Context? = null
+    private val context: Context? = null,
+    private val onInspectClaudePane: () -> String = { "{\"error\":\"no_claude_pane\"}" },
+    private val onSwitchPane: (pane: String) -> String = { "unsupported" },
+    private val onCancelPatch: () -> String = { "ok" }
 ) {
     companion object {
         private const val TAG = "GeminiLive"
@@ -260,13 +263,13 @@ class GeminiLiveVoice(
 
         val patchRepoDecl = JSONObject()
             .put("name", "patch_fftbot_repo")
-            .put("description", "Execute an immediate Direct Gemini API v5.0 code patch on 888znq/FFTBOT using Gemini 4 Hydrogen. The backend coder CANNOT hear our voice chat, so EVERY literal value (exact hex color, pixel size, label, threshold) MUST be explicitly written.")
+            .put("description", "Send a code patch to the background AI pane (Gemini, Claude, ChatGPT, DeepSeek, etc.) for 888znq/FFTBOT. The AI pane CANNOT hear our voice chat, so include EVERY literal value and preserve the user's EXACT target (NEVER swap 'line' for 'background' or 'border' for 'fill'). Do NOT tell the user the patch is done until you receive [STAGE: PATCH_VERIFIED_LIVE].")
             .put("parameters", JSONObject()
                 .put("type", "OBJECT")
                 .put("properties", JSONObject()
                     .put("instruction", JSONObject()
                         .put("type", "STRING")
-                        .put("description", "Self-contained English coding instruction with exact component/file and exact literal values (e.g., 'Change the tick chart canvas background color to pure black #000000'). NEVER say 'as requested'.")
+                        .put("description", "Self-contained English coding instruction preserving the exact target (e.g., 'Change the tick chart line color --chart-line to #22C55E, do NOT change background'). NEVER say 'as requested'.")
                     )
                     .put("exact_values", JSONObject()
                         .put("type", "STRING")
@@ -275,6 +278,30 @@ class GeminiLiveVoice(
                 )
                 .put("required", JSONArray().put("instruction").put("exact_values"))
             )
+
+        val inspectClaudeDecl = JSONObject()
+            .put("name", "inspect_claude_pane")
+            .put("description", "Inspect the hidden background AI pane (Gemini, Claude, ChatGPT, DeepSeek, etc.) without leaving FFTBOT: returns active provider, URL, login state, streaming progress, busy state, and latest reply preview.")
+            .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject()))
+
+        val switchPaneDecl = JSONObject()
+            .put("name", "switch_pane")
+            .put("description", "Switch the visible screen between 'fftbot' (trading bot, default) and 'ai' (or 'claude') to visually inspect the background AI pane via live screenshots if a patch stalls or needs login, then switch back to 'fftbot'.")
+            .put("parameters", JSONObject()
+                .put("type", "OBJECT")
+                .put("properties", JSONObject()
+                    .put("pane", JSONObject()
+                        .put("type", "STRING")
+                        .put("description", "Either 'fftbot' or 'ai'.")
+                    )
+                )
+                .put("required", JSONArray().put("pane"))
+            )
+
+        val cancelPatchDecl = JSONObject()
+            .put("name", "cancel_patch")
+            .put("description", "Stop a stalled or running Claude patch loop and immediately unlock the busy lock so a new patch can start.")
+            .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject()))
 
         val readCodeDecl = JSONObject()
             .put("name", "read_repo_code")
@@ -360,6 +387,9 @@ class GeminiLiveVoice(
                     .put(getHotCacheDecl)
                     .put(reloadBotDecl)
                     .put(addHardcoreRuleDecl)
+                    .put(inspectClaudeDecl)
+                    .put(switchPaneDecl)
+                    .put(cancelPatchDecl)
                 ))
             )
 
@@ -516,12 +546,14 @@ class GeminiLiveVoice(
                                         onStatus("VOICE -> PATCH v5.0", instruction.take(52), "purple")
                                         onVoicePatch(instruction)
                                     }
+                                    val aiName = PatchOrchestrator.activeAiLabel()
                                     responses.put(JSONObject()
                                         .put("id", id).put("name", name)
                                         .put("response", JSONObject()
-                                            .put("status", "patch_started")
-                                            .put("model", GeminiApiClient.MODEL_PRO)
+                                            .put("status", "sent_to_ai_pane")
+                                            .put("model", if (PatchOrchestrator.isUsingClaudePane()) aiName else GeminiApiClient.MODEL_PRO)
                                             .put("instruction", instruction)
+                                            .put("instruction_to_voice", "Tell Chandan in 3-5 Hindi words that you sent the patch to $aiName. Do NOT say it is done until [STAGE: PATCH_VERIFIED_LIVE] arrives.")
                                         )
                                     )
                                 }
@@ -588,6 +620,33 @@ class GeminiLiveVoice(
                                 val rNum = res.optInt("rule_number", 0)
                                 postUi { onStatus("HARDCORE RULE #$rNum", "Active now - staged for repo patch", "green") }
                                 responses.put(JSONObject().put("id", id).put("name", name).put("response", res))
+                            }
+                            "inspect_claude_pane" -> {
+                                val rawStatus = runCatching { onInspectClaudePane() }.getOrElse { "{\"error\":\"${it.message}\"}" }
+                                val parsed = runCatching { JSONObject(rawStatus) }.getOrElse { JSONObject().put("raw", rawStatus) }
+                                responses.put(JSONObject().put("id", id).put("name", name).put("response", parsed))
+                            }
+                            "switch_pane" -> {
+                                val pane = args.optString("pane", "fftbot").trim().lowercase()
+                                val resTxt = runCatching { onSwitchPane(pane) }.getOrElse { "switch error: ${it.message}" }
+                                try { Thread.sleep(350L) } catch (_: InterruptedException) {}
+                                pushOneVisionFrame()
+                                responses.put(JSONObject()
+                                    .put("id", id).put("name", name)
+                                    .put("response", JSONObject()
+                                        .put("status", resTxt)
+                                        .put("active_pane", pane)
+                                        .put("vision_frame_pushed", true)
+                                    )
+                                )
+                            }
+                            "cancel_patch" -> {
+                                val msg = runCatching { onCancelPatch() }.getOrElse { "cancel error: ${it.message}" }
+                                postUi { onStatus("PATCH CANCELLED", "Unlocked for new request", "amber") }
+                                responses.put(JSONObject()
+                                    .put("id", id).put("name", name)
+                                    .put("response", JSONObject().put("status", "cancelled").put("detail", msg))
+                                )
                             }
                         }
                     }

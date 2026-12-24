@@ -79,6 +79,8 @@ class MainActivity : Activity() {
     private var autoTestRx: BroadcastReceiver? = null
 
     private lateinit var topWebView: WebView
+    private lateinit var claudePane: QMiniClaudePane
+    private lateinit var btnPaneToggle: TextView
     private lateinit var topStatusPill: TextView
     private lateinit var loopFill: View
     private lateinit var btnMic: TextView
@@ -126,6 +128,12 @@ class MainActivity : Activity() {
             attachReflowPinchZoom(this)
         }
         root.addView(topWebView)
+
+        // 1B. Hidden Q Mini Claude Sonnet Pane (INVISIBLE by default so Sonnet stays alive in background)
+        claudePane = QMiniClaudePane(this, dp) { visible ->
+            syncPaneToggleBtn(visible)
+        }
+        root.addView(claudePane.rootView)
 
         // 2. Hidden compatibility strip for PatchOrchestrator (visualized by 4-Edge Perimeter instead)
         val loopStrip = FrameLayout(this).apply {
@@ -192,6 +200,31 @@ class MainActivity : Activity() {
         wireDraggableMic(btnMic)
         root.addView(btnMic)
 
+        // 5B. Icon-Only Toggle Button Next to Mic (FFTBOT <-> AI Pane)
+        btnPaneToggle = TextView(this).apply {
+            text = ""
+            contentDescription = "Switch to AI Pane"
+            gravity = Gravity.CENTER
+            elevation = 14f * dp
+            layoutParams = FrameLayout.LayoutParams(
+                micSize,
+                micSize,
+                Gravity.BOTTOM or Gravity.END
+            ).apply {
+                marginEnd = px(74)
+                bottomMargin = px(28)
+            }
+            setOnClickListener {
+                claudePane.setPaneVisible(!claudePane.isVisible())
+            }
+            setOnLongClickListener {
+                showQuickMenuDialog()
+                true
+            }
+        }
+        syncPaneToggleBtn(false)
+        root.addView(btnPaneToggle)
+
         // 6. Non-Blocking Top Flash Pill
         flashLayer = FrameLayout(this).apply {
             visibility = View.GONE
@@ -247,6 +280,8 @@ class MainActivity : Activity() {
             }
         )
         HawkeyeEngine.attachActivity(this) { _, _ -> }
+        claudePane.start()
+        PatchOrchestrator.attachClaudePane { claudePane.currentWebView() }
 
         setContentView(root)
         syncMicBtn()
@@ -326,8 +361,13 @@ class MainActivity : Activity() {
         var resTag = ""
         mainHandler.post {
             runCatching {
-                val w = topWebView.width
-                val h = topWebView.height
+                val target: WebView = if (::claudePane.isInitialized && claudePane.isVisible()) {
+                    claudePane.currentWebView() ?: topWebView
+                } else {
+                    topWebView
+                }
+                val w = target.width
+                val h = target.height
                 if (w > 40 && h > 40) {
                     val targetW = 480
                     val scale = (targetW.toFloat() / w.toFloat()).coerceAtMost(1f)
@@ -336,7 +376,7 @@ class MainActivity : Activity() {
                     val b = Bitmap.createBitmap(outW, outH, Bitmap.Config.RGB_565)
                     val c = Canvas(b)
                     c.scale(scale, scale)
-                    topWebView.draw(c)
+                    target.draw(c)
                     bmp = b
                     resTag = "${outW}x${outH}"
                 }
@@ -499,6 +539,30 @@ class MainActivity : Activity() {
                     onStateChanged = { active ->
                         micMode = active
                         syncMicBtn()
+                    },
+                    onInspectClaudePane = {
+                        val raw = ClaudeAskBridge.inspectStatusBlocking(
+                            if (::claudePane.isInitialized) claudePane.currentWebView() else null
+                        )
+                        val obj = runCatching { org.json.JSONObject(raw) }.getOrElse { org.json.JSONObject().put("raw", raw) }
+                        if (::claudePane.isInitialized) {
+                            obj.put("paneVisible", claudePane.isVisible())
+                            obj.put("sessionNumber", claudePane.currentSessionNumber())
+                        }
+                        obj.put("activeProvider", PatchOrchestrator.activeAiLabel())
+                        obj.put("patchEngine", if (PatchOrchestrator.isUsingClaudePane()) "ai_pane" else "direct_gemini_api")
+                        obj.put("orchestratorBusy", PatchOrchestrator.isBusy())
+                        obj.toString()
+                    },
+                    onSwitchPane = { pane ->
+                        val wantAi = pane == "claude" || pane == "sonnet" || pane == "ai" || pane == "gemini"
+                        mainHandler.post {
+                            if (::claudePane.isInitialized) claudePane.setPaneVisible(wantAi)
+                        }
+                        if (wantAi) "switched_to_ai_pane" else "switched_to_fftbot"
+                    },
+                    onCancelPatch = {
+                        PatchOrchestrator.cancelActiveLoop("Cancelled by voice")
                     }
                 ).also { liveVoice = it }
                 voice.start()
@@ -510,6 +574,108 @@ class MainActivity : Activity() {
         btnMic.text = ""
         btnMic.contentDescription = if (micMode) "Mic On" else "Mic Off"
         btnMic.background = buildMicToggleDrawable(micMode)
+    }
+
+    private fun syncPaneToggleBtn(claudeVisible: Boolean) {
+        if (!::btnPaneToggle.isInitialized) return
+        btnPaneToggle.text = ""
+        btnPaneToggle.contentDescription = if (claudeVisible) "Switch to Trading Bot" else "Switch to AI Pane"
+        btnPaneToggle.background = buildPaneToggleDrawable(claudeVisible)
+        val targetBottom = if (claudeVisible) px(122) else px(28)
+        (btnPaneToggle.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+            if (lp.bottomMargin != targetBottom) {
+                lp.bottomMargin = targetBottom
+                btnPaneToggle.layoutParams = lp
+            }
+        }
+        if (::btnMic.isInitialized) {
+            (btnMic.layoutParams as? FrameLayout.LayoutParams)?.let { lp ->
+                if (lp.bottomMargin != targetBottom) {
+                    lp.bottomMargin = targetBottom
+                    btnMic.layoutParams = lp
+                }
+            }
+        }
+    }
+
+    private fun buildPaneToggleDrawable(aiVisible: Boolean): android.graphics.drawable.Drawable {
+        val density = dp
+        return object : android.graphics.drawable.Drawable() {
+            private val fillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.FILL
+                color = Color.parseColor("#DD050814")
+            }
+            private val ringPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = 1.6f * density
+                color = Color.parseColor(if (aiVisible) "#10B981" else "#A855F7")
+            }
+            private val iconPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.FILL
+                color = Color.parseColor(if (aiVisible) "#10B981" else "#E2E8F0")
+            }
+            private val accentPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = 1.8f * density
+                strokeCap = android.graphics.Paint.Cap.ROUND
+                color = Color.parseColor(if (aiVisible) "#10B981" else "#00F5D4")
+            }
+
+            override fun draw(canvas: android.graphics.Canvas) {
+                val b = bounds
+                val cx = b.exactCenterX()
+                val cy = b.exactCenterY()
+                val r = (minOf(b.width(), b.height()) / 2f) - (1.2f * density)
+                canvas.drawCircle(cx, cy, r, fillPaint)
+                canvas.drawCircle(cx, cy, r, ringPaint)
+
+                if (aiVisible) {
+                    // Trading candlestick icon (tap to return to FFTBOT)
+                    val s = r * 0.48f
+                    // Left candle
+                    val x1 = cx - s * 0.72f
+                    canvas.drawLine(x1, cy - s * 0.75f, x1, cy + s * 0.85f, accentPaint)
+                    canvas.drawRoundRect(x1 - 2.3f * density, cy - s * 0.25f, x1 + 2.3f * density, cy + s * 0.45f, 1.5f * density, 1.5f * density, iconPaint)
+                    // Middle candle
+                    val x2 = cx
+                    canvas.drawLine(x2, cy - s * 0.95f, x2, cy + s * 0.65f, accentPaint)
+                    canvas.drawRoundRect(x2 - 2.3f * density, cy - s * 0.55f, x2 + 2.3f * density, cy + s * 0.20f, 1.5f * density, 1.5f * density, iconPaint)
+                    // Right candle
+                    val x3 = cx + s * 0.72f
+                    canvas.drawLine(x3, cy - s * 0.65f, x3, cy + s * 0.90f, accentPaint)
+                    canvas.drawRoundRect(x3 - 2.3f * density, cy - s * 0.35f, x3 + 2.3f * density, cy + s * 0.50f, 1.5f * density, 1.5f * density, iconPaint)
+                } else {
+                    // AI 4-point sparkle icon (tap to open AI pane)
+                    val s = r * 0.52f
+                    val inner = s * 0.26f
+                    val path = android.graphics.Path().apply {
+                        moveTo(cx, cy - s)
+                        quadTo(cx + inner * 0.3f, cy - inner * 0.3f, cx + s, cy)
+                        quadTo(cx + inner * 0.3f, cy + inner * 0.3f, cx, cy + s)
+                        quadTo(cx - inner * 0.3f, cy + inner * 0.3f, cx - s, cy)
+                        quadTo(cx - inner * 0.3f, cy - inner * 0.3f, cx, cy - s)
+                        close()
+                    }
+                    canvas.drawPath(path, iconPaint)
+                    val dotPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                        style = android.graphics.Paint.Style.FILL
+                        color = Color.parseColor("#00F5D4")
+                    }
+                    canvas.drawCircle(cx + s * 0.68f, cy - s * 0.68f, 2.2f * density, dotPaint)
+                }
+            }
+
+            override fun setAlpha(alpha: Int) {
+                fillPaint.alpha = alpha; ringPaint.alpha = alpha; iconPaint.alpha = alpha; accentPaint.alpha = alpha
+            }
+
+            override fun setColorFilter(colorFilter: android.graphics.ColorFilter?) {
+                fillPaint.colorFilter = colorFilter; ringPaint.colorFilter = colorFilter; iconPaint.colorFilter = colorFilter; accentPaint.colorFilter = colorFilter
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        }
     }
 
     private fun buildMicToggleDrawable(active: Boolean): android.graphics.drawable.Drawable {
@@ -593,31 +759,41 @@ class MainActivity : Activity() {
     }
 
     private fun showQuickMenuDialog() {
+        val aiName = PatchOrchestrator.activeAiLabel()
+        val modeLabel = if (PatchOrchestrator.isUsingClaudePane()) "AI Pane ($aiName)" else "Direct Gemini API"
         val items = arrayOf(
+            if (::claudePane.isInitialized && claudePane.isVisible()) "Switch to FFTBOT Pane" else "Open AI Pane ($aiName)",
+            "Patch Engine: $modeLabel (tap to switch)",
             "Gemini Brain Data Inspector",
             "Toggle Shadow Workflow Strip",
             "Preview Perimeter: Full Green Sweep",
             "Preview Perimeter: Red Error Stop-Button",
             "Reset Perimeter Loop",
             "Toggle Visual DOM Boxes Overlay",
-            "Direct API Text Prompt (Backup)",
+            "Text Prompt (uses active patch engine)",
             "Hard Reload FFTBOT",
             "Patch Diagnostics & Rollback",
             "Edit Bot URL"
         )
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Q v5.0 Single-Pane")
+            .setTitle("Q v6.0 + Universal AI Pane")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> GeminiBrainInspector.showInspectorDialog(this)
+                    0 -> if (::claudePane.isInitialized) claudePane.setPaneVisible(!claudePane.isVisible())
                     1 -> {
+                        val next = !PatchOrchestrator.isUsingClaudePane()
+                        PatchOrchestrator.setUseClaudePane(next)
+                        flash("PATCH ENGINE", if (next) "AI Pane (${PatchOrchestrator.activeAiLabel()})" else "Direct Gemini API", "purple")
+                    }
+                    2 -> GeminiBrainInspector.showInspectorDialog(this)
+                    3 -> {
                         val on = ThirdEyeLoopController.toggleShadowStrip()
                         flash("SHADOW WORKFLOW", if (on) "Visible in background" else "Hidden", "cyan")
                     }
-                    2 -> ThirdEyeLoopController.runPreview(-1)
-                    3 -> ThirdEyeLoopController.runPreview(2)
-                    4 -> ThirdEyeLoopController.resetToIdle()
-                    5 -> {
+                    4 -> ThirdEyeLoopController.runPreview(-1)
+                    5 -> ThirdEyeLoopController.runPreview(2)
+                    6 -> ThirdEyeLoopController.resetToIdle()
+                    7 -> {
                         if (GeminiBrainInspector.domBoxesVisible) {
                             HawkeyeOverlay.hideDomBoxes()
                             GeminiBrainInspector.domBoxesVisible = false
@@ -627,14 +803,14 @@ class MainActivity : Activity() {
                             GeminiBrainInspector.domBoxesVisible = true
                         }
                     }
-                    6 -> showDirectPromptDialog()
-                    7 -> {
+                    8 -> showDirectPromptDialog()
+                    9 -> {
                         topHadError = false
                         showTopStatus("RELOADING FFTBOT...", isError = false, autoHideMs = 0L)
                         hardLoadTopUrl()
                     }
-                    8 -> PatchOrchestrator.showDiagnostics()
-                    9 -> showTopUrlDialog()
+                    10 -> PatchOrchestrator.showDiagnostics()
+                    11 -> showTopUrlDialog()
                 }
             }
             .setNegativeButton("Close", null)
@@ -970,6 +1146,7 @@ class MainActivity : Activity() {
                 }
                 if (!topHadError) {
                     showTopStatus("LIVE \u00B7 ${shortHost(url)}", isError = false, autoHideMs = 1400L)
+                    PatchOrchestrator.onTopPageReloaded(url.orEmpty())
                 }
             }
             override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
@@ -1058,8 +1235,17 @@ class MainActivity : Activity() {
 
     private fun px(v: Int): Int = (v * dp).toInt().coerceAtLeast(1)
 
+    override fun onPause() {
+        if (::claudePane.isInitialized) claudePane.saveAll()
+        super.onPause()
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (::claudePane.isInitialized && claudePane.isVisible()) {
+            if (claudePane.canGoBack()) claudePane.goBack() else claudePane.setPaneVisible(false)
+            return
+        }
         if (::topWebView.isInitialized && topWebView.canGoBack()) {
             topWebView.goBack()
             return
@@ -1084,6 +1270,7 @@ class MainActivity : Activity() {
         GeminiBrainInspector.detachHud()
         liveVoice?.stop()
         autoTestRx?.let { runCatching { unregisterReceiver(it) } }
+        if (::claudePane.isInitialized) claudePane.destroy()
         if (::topWebView.isInitialized) topWebView.destroy()
         HawkeyeEngine.detachActivity(this)
         super.onDestroy()

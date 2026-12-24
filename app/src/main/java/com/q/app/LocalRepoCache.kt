@@ -197,7 +197,7 @@ object LocalRepoCache {
                 .append(" / ").append(total).append("L, ram-cache) ====\n")
             sb.append(lines.subList(lo - 1, hi).joinToString("\n")).append("\n\n")
         }
-        return sb.toString().trim().take(8500).ifBlank { null }
+        return sb.toString().trim().take(28000).ifBlank { null }
     }
 
     fun isHydrated(repo: String): Boolean = cachedRepo.equals(repo, ignoreCase = true) && files.isNotEmpty()
@@ -271,9 +271,26 @@ object LocalRepoCache {
             }
         }
 
+        if (repo.equals("FFTBOT", ignoreCase = true)) {
+            val styleRe = Regex("""\b(color|colour|bg|background|theme|dark|light|line|chart|pill|bar|css|style|border|text|font|purple|green|red|blue|white|black|yellow|cyan|amber|pink|orange)\b""")
+            if (styleRe.containsMatchIn(lowPrompt)) {
+                val htmlLines = files["public/index.html"]
+                if (htmlLines != null) {
+                    rawSpecs.add(0, "public/index.html:1-${minOf(45, htmlLines.size)}")
+                    val lockIdx = htmlLines.indexOfFirst { it.contains("fft-5color-lock", ignoreCase = true) }
+                    if (lockIdx >= 0) {
+                        var endIdx = (lockIdx + 90).coerceAtMost(htmlLines.lastIndex)
+                        for (j in lockIdx..minOf(lockIdx + 140, htmlLines.lastIndex)) {
+                            if (htmlLines[j].contains("</style>", ignoreCase = true)) { endIdx = j; break }
+                        }
+                        rawSpecs.add(1, "public/index.html:${lockIdx + 1}-${endIdx + 1}")
+                    }
+                }
+            }
+        }
         if (rawSpecs.isEmpty()) return null
-        val merged = mergeSpecs(rawSpecs, maxCount = 2)
-        return localSliceSpecs(repo, merged)?.take(4800)
+        val merged = mergeSpecs(rawSpecs, maxCount = 5)
+        return localSliceSpecs(repo, merged)?.take(18000)
     }
 
     private fun mergeSpecs(rawSpecs: List<String>, maxCount: Int): List<String> {

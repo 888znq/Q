@@ -13,7 +13,11 @@ import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
@@ -33,6 +37,7 @@ import android.widget.Toast
 import androidx.webkit.ProfileStore
 import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
+import kotlin.math.roundToInt
 
 class QMiniClaudePane(
     private val activity: Activity,
@@ -46,6 +51,9 @@ class QMiniClaudePane(
         private const val DEFAULT_COUNT = 20
         private const val KEEP_LOADED = 4
         private const val PREFS = "q_claude_sessions"
+        private const val KEY_AI_ZOOM = "ai_zoom_pct"
+        private const val MIN_ZOOM_PCT = 40
+        private const val MAX_ZOOM_PCT = 200
 
         private fun supported() = WebViewFeature.isFeatureSupported(WebViewFeature.MULTI_PROFILE)
 
@@ -59,14 +67,16 @@ class QMiniClaudePane(
             if (supported()) WebViewCompat.getProfile(web).cookieManager else CookieManager.getInstance()
     }
 
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val views = LinkedHashMap<Int, WebView>()
     private var current: WebView? = null
+    private var aiZoomPct: Int = prefs.getInt(KEY_AI_ZOOM, 100).coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
 
     private val host = FrameLayout(activity)
     private val grid = LinearLayout(activity).apply {
         orientation = LinearLayout.VERTICAL
-        setPadding(px(4), px(4), px(4), px(2))
+        setPadding(zpx(4), zpx(4), zpx(4), zpx(2))
         setBackgroundColor(Color.parseColor("#080C17"))
     }
     private val gridWrap = ScrollView(activity).apply {
@@ -76,22 +86,25 @@ class QMiniClaudePane(
         addView(grid)
     }
     private val urlBar: EditText
+    private val btnGo: TextView
+    private val btnReload: TextView
     private val btnBotToggle: TextView
     private val btnBarMic: TextView
+    private val bottomBar: LinearLayout
 
     val rootView: LinearLayout
 
     init {
         urlBar = EditText(activity).apply {
             setSingleLine()
-            textSize = 12f
+            textSize = 12f * barScale()
             hint = "Enter any AI URL..."
             setSelectAllOnFocus(true)
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#64748B"))
-            setPadding(px(10), px(5), px(10), px(5))
+            setPadding(zpx(10), zpx(5), zpx(10), zpx(5))
             background = GradientDrawable().apply {
-                cornerRadius = 8f * dp
+                cornerRadius = 8f * dp * barScale()
                 setColor(Color.parseColor("#111827"))
                 setStroke(px(1), Color.parseColor("#1E293B"))
             }
@@ -103,20 +116,23 @@ class QMiniClaudePane(
         fun iconBtn(label: String, desc: String, tap: () -> Unit) = TextView(activity).apply {
             text = label
             contentDescription = desc
-            textSize = 15f
+            textSize = 15f * barScale()
             gravity = Gravity.CENTER
             setTextColor(Color.WHITE)
-            layoutParams = LinearLayout.LayoutParams(px(30), px(30))
+            layoutParams = LinearLayout.LayoutParams(zpx(30), zpx(30))
             setOnClickListener { tap() }
         }
+
+        btnGo = iconBtn("\u27A4", "Go") { go() }
+        btnReload = iconBtn("\u21BB", "Reload") { current?.reload() }
 
         btnBotToggle = TextView(activity).apply {
             text = ""
             contentDescription = "Switch to Trading Bot"
             gravity = Gravity.CENTER
             background = buildDockBotDrawable()
-            layoutParams = LinearLayout.LayoutParams(px(30), px(30)).apply {
-                marginStart = px(4)
+            layoutParams = LinearLayout.LayoutParams(zpx(30), zpx(30)).apply {
+                marginStart = zpx(4)
             }
             setOnClickListener { setPaneVisible(false) }
             setOnLongClickListener {
@@ -130,8 +146,8 @@ class QMiniClaudePane(
             contentDescription = "Mic Off"
             gravity = Gravity.CENTER
             background = buildDockMicDrawable(false)
-            layoutParams = LinearLayout.LayoutParams(px(30), px(30)).apply {
-                marginStart = px(5)
+            layoutParams = LinearLayout.LayoutParams(zpx(30), zpx(30)).apply {
+                marginStart = zpx(5)
             }
             setOnClickListener { onToggleMic() }
             setOnLongClickListener {
@@ -144,16 +160,16 @@ class QMiniClaudePane(
             setBackgroundColor(Color.parseColor("#1E293B"))
         }
 
-        val bottomBar = LinearLayout(activity).apply {
+        bottomBar = LinearLayout(activity).apply {
             gravity = Gravity.CENTER_VERTICAL
-            minimumHeight = px(38)
-            setPadding(px(6), px(4), px(6), px(4))
+            minimumHeight = zpx(38)
+            setPadding(zpx(6), zpx(4), zpx(6), zpx(4))
             setBackgroundColor(Color.parseColor("#0B1020"))
-            addView(urlBar, LinearLayout.LayoutParams(0, px(30), 1f).apply {
-                marginEnd = px(2)
+            addView(urlBar, LinearLayout.LayoutParams(0, zpx(30), 1f).apply {
+                marginEnd = zpx(2)
             })
-            addView(iconBtn("\u27A4", "Go") { go() })
-            addView(iconBtn("\u21BB", "Reload") { current?.reload() })
+            addView(btnGo)
+            addView(btnReload)
             addView(btnBotToggle)
             addView(btnBarMic)
         }
@@ -175,9 +191,100 @@ class QMiniClaudePane(
         }
     }
 
+    private fun px(v: Int): Int = (v * dp).toInt().coerceAtLeast(1)
+    private fun barScale(): Float = (aiZoomPct / 100f).coerceIn(0.65f, 1.55f)
+    private fun zpx(v: Int): Int = (v * dp * barScale()).roundToInt().coerceAtLeast(1)
+
     fun setMicActive(active: Boolean) {
         btnBarMic.contentDescription = if (active) "Mic On" else "Mic Off"
         btnBarMic.background = buildDockMicDrawable(active)
+    }
+
+    private fun applyBottomBarZoom() {
+        val s = barScale()
+        grid.setPadding(zpx(4), zpx(4), zpx(4), zpx(2))
+        bottomBar.minimumHeight = zpx(38)
+        bottomBar.setPadding(zpx(6), zpx(4), zpx(6), zpx(4))
+
+        urlBar.textSize = 12f * s
+        urlBar.setPadding(zpx(10), zpx(4), zpx(10), zpx(4))
+        (urlBar.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+            lp.height = zpx(30)
+            lp.marginEnd = zpx(2)
+            urlBar.layoutParams = lp
+        }
+
+        val btnSz = zpx(30)
+        listOf(btnGo, btnReload).forEach { b ->
+            b.textSize = 15f * s
+            (b.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.width = btnSz
+                lp.height = btnSz
+                b.layoutParams = lp
+            }
+        }
+        (btnBotToggle.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+            lp.width = btnSz
+            lp.height = btnSz
+            lp.marginStart = zpx(4)
+            btnBotToggle.layoutParams = lp
+        }
+        (btnBarMic.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+            lp.width = btnSz
+            lp.height = btnSz
+            lp.marginStart = zpx(5)
+            btnBarMic.layoutParams = lp
+        }
+        renderGrid()
+    }
+
+    private fun applyWebReflowZoom(wv: WebView, pct: Int, notifyResize: Boolean) {
+        val resizeJs = if (notifyResize) "window.dispatchEvent(new Event('resize'));" else ""
+        val js = "(function(){try{document.documentElement.style.zoom='${pct}%';$resizeJs}catch(e){}})();"
+        wv.evaluateJavascript(js, null)
+    }
+
+    private fun applyAiReflowZoom(pct: Int, persist: Boolean, notifyResize: Boolean) {
+        aiZoomPct = pct.coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
+        if (persist) {
+            prefs.edit().putInt(KEY_AI_ZOOM, aiZoomPct).apply()
+        }
+        views.values.forEach { applyWebReflowZoom(it, aiZoomPct, notifyResize) }
+        applyBottomBarZoom()
+    }
+
+    @SuppressLint("ClickableViewAccessibility")
+    private fun attachReflowPinchZoom(wv: WebView) {
+        var scaling = false
+        val detector = ScaleGestureDetector(
+            activity,
+            object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
+                    scaling = true
+                    return true
+                }
+
+                override fun onScale(d: ScaleGestureDetector): Boolean {
+                    val next = (aiZoomPct * d.scaleFactor).roundToInt().coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
+                    if (next != aiZoomPct) {
+                        applyAiReflowZoom(next, persist = false, notifyResize = false)
+                    }
+                    return true
+                }
+
+                override fun onScaleEnd(d: ScaleGestureDetector) {
+                    scaling = false
+                    applyAiReflowZoom(aiZoomPct, persist = true, notifyResize = true)
+                }
+            }
+        )
+        wv.setOnTouchListener { _, ev ->
+            detector.onTouchEvent(ev)
+            if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
+                scaling = false
+            }
+            scaling || ev.pointerCount >= 2
+        }
     }
 
     private fun buildDockBotDrawable(): Drawable {
@@ -273,7 +380,6 @@ class QMiniClaudePane(
                 canvas.drawCircle(cx, cy, r, fillPaint)
                 canvas.drawCircle(cx, cy, r, ringPaint)
 
-                // Proportionally scaled microphone glyph inside 30dp circle
                 val capW = r * 0.18f
                 val capTop = cy - r * 0.48f
                 val capBot = cy + r * 0.08f
@@ -303,7 +409,6 @@ class QMiniClaudePane(
         }
     }
 
-    private fun px(v: Int): Int = (v * dp).toInt().coerceAtLeast(1)
     private fun ids() = prefs.getString("ids", "0")!!.split(",").mapNotNull { it.toIntOrNull() }.ifEmpty { listOf(0) }
     private fun currentId() = prefs.getInt("current", 0).let { if (it in ids()) it else ids().first() }
     private fun toast(text: String) = Toast.makeText(activity, text, Toast.LENGTH_SHORT).show()
@@ -314,6 +419,7 @@ class QMiniClaudePane(
             prefs.edit().putBoolean("seeded", true).apply()
         }
         show(currentId())
+        applyBottomBarZoom()
     }
 
     fun currentWebView(): WebView? = current
@@ -391,6 +497,7 @@ class QMiniClaudePane(
         urlBar.clearFocus()
         urlBar.setText(web.url.orEmpty())
         if (old == null) web.loadUrl(prefs.getString("url_$id", DEFAULT_URL) ?: DEFAULT_URL)
+        else if (aiZoomPct != 100) applyWebReflowZoom(web, aiZoomPct, notifyResize = true)
         while (views.size > KEEP_LOADED) unload(views.keys.first())
         renderGrid()
     }
@@ -406,6 +513,11 @@ class QMiniClaudePane(
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
         settings.databaseEnabled = true
+        settings.useWideViewPort = true
+        settings.loadWithOverviewMode = true
+        settings.setSupportZoom(false)
+        settings.builtInZoomControls = false
+        settings.displayZoomControls = false
         settings.userAgentString = WebSettings.getDefaultUserAgent(activity)
             .replace("; wv", "")
             .replace(Regex("Version/\\d+\\.\\d+\\s*"), "")
@@ -417,6 +529,7 @@ class QMiniClaudePane(
             }
         }
         ClaudeAskBridge.attach(this)
+        attachReflowPinchZoom(this)
         webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest) =
                 request.url.scheme !in listOf("http", "https")
@@ -428,6 +541,10 @@ class QMiniClaudePane(
             override fun onPageFinished(view: WebView, url: String) {
                 cookies(view).flush()
                 if (view === current && !urlBar.hasFocus()) urlBar.setText(url)
+                if (aiZoomPct != 100) {
+                    applyWebReflowZoom(view, aiZoomPct, notifyResize = true)
+                    mainHandler.postDelayed({ applyWebReflowZoom(view, aiZoomPct, notifyResize = true) }, 600L)
+                }
             }
         }
     }
@@ -480,16 +597,18 @@ class QMiniClaudePane(
 
     private fun menu() {
         AlertDialog.Builder(activity)
-            .setTitle("AI Sessions")
+            .setTitle("AI Sessions (Zoom $aiZoomPct%)")
             .setItems(arrayOf(
                 "Add new session",
                 "Delete any session",
-                "Switch AI / New Chat"
+                "Switch AI / New Chat",
+                "Reset AI Zoom (100%)"
             )) { _, choice ->
                 when (choice) {
                     0 -> if (supported()) show(create()) else toast("Update Android System WebView")
                     1 -> pickDelete()
                     2 -> showAiSwitcher()
+                    3 -> applyAiReflowZoom(100, persist = true, notifyResize = true)
                 }
             }
             .setNegativeButton("Cancel", null)
@@ -517,9 +636,10 @@ class QMiniClaudePane(
         val cur = currentId()
         val sorted = ids().onEach { number(it) }.sortedBy { number(it) }
         val managerSlotId = sorted.firstOrNull { number(it) == 20 } ?: sorted.lastOrNull()
+        val s = barScale()
 
         val wrapLp = gridWrap.layoutParams
-        wrapLp.height = if (sorted.size > 20) px(92) else LinearLayout.LayoutParams.WRAP_CONTENT
+        wrapLp.height = if (sorted.size > 20) zpx(92) else LinearLayout.LayoutParams.WRAP_CONTENT
         gridWrap.layoutParams = wrapLp
 
         grid.removeAllViews()
@@ -530,13 +650,13 @@ class QMiniClaudePane(
                 val isCur = (id == cur)
                 row.addView(TextView(activity).apply {
                     text = num.toString()
-                    textSize = 11f
+                    textSize = 11f * s
                     typeface = Typeface.MONOSPACE
                     setTypeface(typeface, if (isCur) Typeface.BOLD else Typeface.NORMAL)
                     setTextColor(if (isCur) Color.parseColor("#00F5D4") else Color.parseColor("#CBD5E1"))
                     gravity = Gravity.CENTER
                     background = GradientDrawable().apply {
-                        cornerRadius = 6f * dp
+                        cornerRadius = 6f * dp * s
                         setColor(if (isCur) Color.parseColor("#132036") else Color.parseColor("#0D1322"))
                         if (isCur) setStroke(px(1), Color.parseColor("#00F5D4"))
                     }
@@ -547,7 +667,7 @@ class QMiniClaudePane(
                             true
                         }
                     }
-                }, LinearLayout.LayoutParams(0, px(28), 1f).apply {
+                }, LinearLayout.LayoutParams(0, zpx(28), 1f).apply {
                     setMargins(px(1), px(1), px(1), px(1))
                 })
             }

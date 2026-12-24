@@ -34,9 +34,8 @@ import kotlin.math.sqrt
 
 class GeminiLiveVoice(
     private val apiKey: String,
-    private val getCurrentPrompt: () -> String,
-    private val onSetPrompt: (String) -> Unit,
-    private val onClickPayload: () -> Unit,
+    private val onVoicePatch: (instruction: String) -> Unit,
+    private val onReloadBot: () -> Unit,
     private val onStatus: (title: String, sub: String, tone: String) -> Unit,
     private val onStateChanged: (active: Boolean) -> Unit,
     private val context: Context? = null
@@ -77,6 +76,20 @@ class GeminiLiveVoice(
 
     fun isActive(): Boolean = running.get()
 
+    fun sendSystemUpdate(message: String) {
+        if (!running.get() || !setupDone.get()) return
+        val turn = JSONObject()
+            .put("role", "user")
+            .put("parts", JSONArray().put(JSONObject().put("text", "[SYSTEM UPDATE] $message")))
+        val payload = JSONObject().put(
+            "clientContent",
+            JSONObject()
+                .put("turns", JSONArray().put(turn))
+                .put("turnComplete", true)
+        )
+        runCatching { ws?.send(payload.toString()) }
+    }
+
     fun start() {
         if (!running.compareAndSet(false, true)) return
         setupDone.set(false)
@@ -87,13 +100,13 @@ class GeminiLiveVoice(
 
         postUi {
             onStateChanged(true)
-            onStatus("FFTBOT G4 LIVE", "Loading 12 Hardcore Rules + Hot Cache...", "purple")
+            onStatus("GEMINI 4 LIVE", "Connecting single-pane voice co-pilot...", "purple")
         }
 
         val req = Request.Builder().url(WS_BASE + Uri.encode(apiKey.trim())).build()
         ws = client.newWebSocket(req, object : WebSocketListener() {
             override fun onOpen(webSocket: WebSocket, response: Response) {
-                Log.d(TAG, "WS open (HTTP ${response.code}), sending FFTBOT Hardcore Rules")
+                Log.d(TAG, "WS open (HTTP ${response.code}), sending v5.0 single-pane setup")
                 sendSetup(webSocket)
             }
 
@@ -128,7 +141,7 @@ class GeminiLiveVoice(
 
     fun stop() {
         if (!running.get()) return
-        stopInternal("WRITE MODE", "FFTBOT Gemini Live mic off", "cyan")
+        stopInternal("MIC OFF", "Gemini 4 Live disconnected", "cyan")
     }
 
     private fun stopInternal(title: String, sub: String, tone: String) {
@@ -199,41 +212,59 @@ class GeminiLiveVoice(
     }
 
     private fun sendSetup(webSocket: WebSocket) {
-        val sysPrompt = HardcoreRulesStore.buildFullSystemInstruction(context)
+        val baseRules = HardcoreRulesStore.buildFullSystemInstruction(context)
+        val singlePaneOverride = """
 
-        val setPromptDecl = JSONObject()
-            .put("name", "set_prompt")
-            .put("description", "Write or update the clean English prompt inside the bottom bar prompt input box.")
+[ACTIVE ARCHITECTURE OVERRIDE - V5.0 SINGLE-PANE DIRECT GEMINI API]
+- There is NO bottom chat pane, NO prompt box, and NO payload button anymore. The screen displays ONLY the live FFTBOT app.
+- For ANY question about balance, win rate, today's PnL, open trades, or pair performance: ALWAYS call get_live_trades() first and answer crisply with exact live numbers. Never guess or invent numbers.
+- For deeper strategy, drawdown, or quantitative trade analysis: call ask_gemini_pro(question) which runs Gemini 4 Hydrogen over live telemetry.
+- Whenever Chandan asks to modify, fix, redesign, or patch anything in his FFTBOT repo: call patch_fftbot_repo(instruction) with a clear, concrete English coding instruction. That immediately triggers Direct Gemini API v5.0 (Gemini 4 Hydrogen) to slice, generate a diff, hot-apply, push to GitHub 888znq/FFTBOT, and reload the bot.
+- If Chandan asks to refresh or reload the bot screen: call reload_bot().
+- Keep spoken responses concise, direct, and grounded strictly in tool results.
+        """.trimIndent()
+
+        val sysPrompt = baseRules + "\n" + singlePaneOverride
+
+        val getLiveTradesDecl = JSONObject()
+            .put("name", "get_live_trades")
+            .put("description", "Fetch real-time FFTBOT Render /trade telemetry (balance, UTC-day PnL, win rate, wins/losses, open trades, top pairs) plus Hot Cache.")
+            .put("parameters", JSONObject()
+                .put("type", "OBJECT")
+                .put("properties", JSONObject())
+            )
+
+        val patchRepoDecl = JSONObject()
+            .put("name", "patch_fftbot_repo")
+            .put("description", "Execute an immediate Direct Gemini API v5.0 code patch on 888znq/FFTBOT using Gemini 4 Hydrogen, then hot-apply, push to GitHub, and reload FFTBOT.")
             .put("parameters", JSONObject()
                 .put("type", "OBJECT")
                 .put("properties", JSONObject()
-                    .put("text", JSONObject()
+                    .put("instruction", JSONObject()
                         .put("type", "STRING")
-                        .put("description", "The clean, concise English prompt to put into the bottom input box (empty string to clear).")
+                        .put("description", "Exact, concise English engineering instruction describing the change to apply in 888znq/FFTBOT.")
                     )
                 )
-                .put("required", JSONArray().put("text"))
+                .put("required", JSONArray().put("instruction"))
             )
 
-        val getPromptDecl = JSONObject()
-            .put("name", "get_current_prompt")
-            .put("description", "Read the current text inside the bottom bar prompt box before doing delta edits.")
+        val askProDecl = JSONObject()
+            .put("name", "ask_gemini_pro")
+            .put("description", "Run deep analysis on live FFTBOT trade performance, win rate patterns, or risk settings using Gemini 4 Hydrogen.")
             .put("parameters", JSONObject()
                 .put("type", "OBJECT")
-                .put("properties", JSONObject())
-            )
-
-        val clickPayloadDecl = JSONObject()
-            .put("name", "click_payload")
-            .put("description", "Click the bottom bar Payload triangle button ONLY when Chandan explicitly says to click payload, fire, or send.")
-            .put("parameters", JSONObject()
-                .put("type", "OBJECT")
-                .put("properties", JSONObject())
+                .put("properties", JSONObject()
+                    .put("question", JSONObject()
+                        .put("type", "STRING")
+                        .put("description", "Analytical question to answer using live FFTBOT telemetry.")
+                    )
+                )
+                .put("required", JSONArray().put("question"))
             )
 
         val getHotCacheDecl = JSONObject()
             .put("name", "get_hot_cache")
-            .put("description", "Fetch FFTBOT Hot Cache: today's live trades since 00:00 IST, older history, or latest patching loop errors.")
+            .put("description", "Fetch FFTBOT Hot Cache: today's trades, historical performance, or latest patch loop status/errors.")
             .put("parameters", JSONObject()
                 .put("type", "OBJECT")
                 .put("properties", JSONObject()
@@ -245,9 +276,17 @@ class GeminiLiveVoice(
                 .put("required", JSONArray().put("scope"))
             )
 
+        val reloadBotDecl = JSONObject()
+            .put("name", "reload_bot")
+            .put("description", "Hard-reload the full-screen FFTBOT web view.")
+            .put("parameters", JSONObject()
+                .put("type", "OBJECT")
+                .put("properties", JSONObject())
+            )
+
         val addHardcoreRuleDecl = JSONObject()
             .put("name", "add_hardcore_rule")
-            .put("description", "Add a new permanent FFTBOT hardcore rule immediately and stage the exact repo patch for 888znq/Q.")
+            .put("description", "Add a new permanent FFTBOT hardcore rule immediately and stage the repo patch.")
             .put("parameters", JSONObject()
                 .put("type", "OBJECT")
                 .put("properties", JSONObject()
@@ -257,7 +296,7 @@ class GeminiLiveVoice(
                     )
                     .put("rule_text", JSONObject()
                         .put("type", "STRING")
-                        .put("description", "Exact permanent rule instruction to enforce in all future sessions.")
+                        .put("description", "Exact permanent rule instruction to enforce.")
                     )
                 )
                 .put("required", JSONArray().put("rule_text"))
@@ -280,16 +319,17 @@ class GeminiLiveVoice(
             )
             .put("tools", JSONArray()
                 .put(JSONObject().put("functionDeclarations", JSONArray()
-                    .put(setPromptDecl)
-                    .put(getPromptDecl)
-                    .put(clickPayloadDecl)
+                    .put(getLiveTradesDecl)
+                    .put(patchRepoDecl)
+                    .put(askProDecl)
                     .put(getHotCacheDecl)
+                    .put(reloadBotDecl)
                     .put(addHardcoreRuleDecl)
                 ))
             )
 
         val payload = JSONObject().put("setup", setup).toString()
-        Log.d(TAG, "Sent setup with 12 FFTBOT Hardcore Rules + Hot Cache (${payload.length} chars)")
+        Log.d(TAG, "Sent v5.0 single-pane setup (${payload.length} chars)")
         webSocket.send(payload)
     }
 
@@ -298,10 +338,10 @@ class GeminiLiveVoice(
         val json = try { JSONObject(raw) } catch (_: Throwable) { return }
 
         if (json.has("setupComplete")) {
-            Log.d(TAG, "setupComplete received - FFTBOT Hardcore Rules armed")
+            Log.d(TAG, "setupComplete received - Gemini 4 Live armed")
             if (setupDone.compareAndSet(false, true)) {
                 startAudioPipeline()
-                postUi { onStatus("FFTBOT LIVE", "12 Hardcore Rules (Hindi) + Hot Cache active", "green") }
+                postUi { onStatus("GEMINI 4 LIVE", "Speak: trade stats or FFTBOT patch", "green") }
             }
             return
         }
@@ -320,52 +360,89 @@ class GeminiLiveVoice(
                         Log.d(TAG, "Tool call: $name($args)")
 
                         when (name) {
-                            "set_prompt" -> {
-                                val txt = args.optString("text", "").trim()
-                                postUi {
-                                    onSetPrompt(txt)
-                                    onStatus(
-                                        if (txt.isEmpty()) "PROMPT CLEARED" else "PROMPT DRAFTED",
-                                        txt.ifEmpty { "Bottom box cleared" }.take(48),
-                                        "cyan"
+                            "get_live_trades" -> {
+                                postUi { onStatus("LIVE /trade", "Pulling Render telemetry...", "cyan") }
+                                val respObj = JSONObject()
+                                val liveText = runCatching {
+                                    DevHubClient.formatRenderTradeSummary(DevHubClient.fetchRenderTrade())
+                                }.getOrElse { "Render /trade error: ${it.message}" }
+                                respObj.put("live_render_trade", liveText)
+                                respObj.put("hot_cache", HotCacheStore.queryScope(context, "today"))
+                                responses.put(JSONObject()
+                                    .put("id", id)
+                                    .put("name", name)
+                                    .put("response", respObj)
+                                )
+                            }
+                            "patch_fftbot_repo" -> {
+                                val instruction = args.optString("instruction", "").trim()
+                                if (instruction.isEmpty()) {
+                                    responses.put(JSONObject()
+                                        .put("id", id)
+                                        .put("name", name)
+                                        .put("response", JSONObject().put("status", "error").put("reason", "Empty patch instruction"))
+                                    )
+                                } else {
+                                    postUi {
+                                        onStatus("VOICE -> PATCH v5.0", instruction.take(52), "purple")
+                                        onVoicePatch(instruction)
+                                    }
+                                    responses.put(JSONObject()
+                                        .put("id", id)
+                                        .put("name", name)
+                                        .put("response", JSONObject()
+                                            .put("status", "patch_started")
+                                            .put("model", GeminiApiClient.MODEL_PRO)
+                                            .put("instruction", instruction)
+                                            .put("note", "Direct Gemini API v5.0 patching started; a system update will follow once applied.")
+                                        )
                                     )
                                 }
-                                responses.put(JSONObject()
-                                    .put("id", id)
-                                    .put("name", name)
-                                    .put("response", JSONObject().put("result", "ok").put("prompt", txt))
-                                )
                             }
-                            "get_current_prompt" -> {
-                                val cur = getCurrentPrompt()
-                                responses.put(JSONObject()
-                                    .put("id", id)
-                                    .put("name", name)
-                                    .put("response", JSONObject().put("prompt", cur))
-                                )
-                            }
-                            "click_payload" -> {
-                                val cur = getCurrentPrompt()
-                                postUi {
-                                    onStatus("VOICE -> PAYLOAD", "Clicking \u25B2 Payload button...", "purple")
-                                    onClickPayload()
+                            "ask_gemini_pro" -> {
+                                val question = args.optString("question", "").trim()
+                                postUi { onStatus("GEMINI 4 ANALYSIS", question.take(48), "cyan") }
+                                val answer = runCatching {
+                                    val live = DevHubClient.formatRenderTradeSummary(DevHubClient.fetchRenderTrade())
+                                    val res = GeminiApiClient.generateChat(
+                                        primaryModel = GeminiApiClient.MODEL_PRO,
+                                        fallbackModel = GeminiApiClient.MODEL_FALLBACK,
+                                        systemInstruction = "You are a concise quantitative analyst for 888znq/FFTBOT. Use ONLY the live telemetry provided. Answer in 3-5 tight spoken-friendly sentences.",
+                                        turns = listOf(GeminiApiClient.Turn("user", "$live\n\nQUESTION:\n$question")),
+                                        temperature = 0.2
+                                    )
+                                    JSONObject()
+                                        .put("model", res.modelUsed)
+                                        .put("latency_ms", res.latencyMs)
+                                        .put("analysis", res.text)
+                                }.getOrElse {
+                                    JSONObject().put("error", it.message ?: "Analysis failed")
                                 }
                                 responses.put(JSONObject()
                                     .put("id", id)
                                     .put("name", name)
-                                    .put("response", JSONObject().put("result", "clicked").put("prompt", cur))
+                                    .put("response", answer)
                                 )
                             }
                             "get_hot_cache" -> {
                                 val scope = args.optString("scope", "today")
                                 val data = HotCacheStore.queryScope(context, scope)
-                                postUi {
-                                    onStatus("FFTBOT HOT CACHE", "Synced $scope snapshot", "cyan")
-                                }
+                                postUi { onStatus("FFTBOT HOT CACHE", "Synced $scope snapshot", "cyan") }
                                 responses.put(JSONObject()
                                     .put("id", id)
                                     .put("name", name)
                                     .put("response", data)
+                                )
+                            }
+                            "reload_bot" -> {
+                                postUi {
+                                    onStatus("RELOADING FFTBOT", "Refreshing live bot view...", "cyan")
+                                    onReloadBot()
+                                }
+                                responses.put(JSONObject()
+                                    .put("id", id)
+                                    .put("name", name)
+                                    .put("response", JSONObject().put("status", "reloaded"))
                                 )
                             }
                             "add_hardcore_rule" -> {
@@ -373,9 +450,7 @@ class GeminiLiveVoice(
                                 val ruleTxt = args.optString("rule_text", "")
                                 val res = HardcoreRulesStore.addPendingRule(context, title, ruleTxt)
                                 val rNum = res.optInt("rule_number", 0)
-                                postUi {
-                                    onStatus("HARDCORE RULE #$rNum", "Active now - staged for repo patch", "green")
-                                }
+                                postUi { onStatus("HARDCORE RULE #$rNum", "Active now - staged for repo patch", "green") }
                                 responses.put(JSONObject()
                                     .put("id", id)
                                     .put("name", name)

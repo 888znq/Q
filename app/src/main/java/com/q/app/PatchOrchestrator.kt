@@ -70,10 +70,10 @@ object PatchOrchestrator {
     fun attach(
         activity: Activity,
         topWebView: WebView,
-        bottomWebView: WebView,
+        bottomWebView: WebView? = null,
         loopFill: View,
-        barPrompt: EditText,
-        btnPayload: Button,
+        barPrompt: EditText? = null,
+        btnPayload: Button? = null,
         dp: Float,
         onFlash: (title: String, sub: String, tone: String) -> Unit
     ) {
@@ -103,12 +103,12 @@ object PatchOrchestrator {
             historyUrl = DevHubClient.DEV_HUB_URL + "?action=hotcache&scope=history"
         )
 
-        // Attach headless AI WebView bridge
-        bridge = prepareAiView(bottomWebView)
+        // Attach headless AI WebView bridge only if a bottom WebView is present
+        bridge = bottomWebView?.let { prepareAiView(it) }
 
-        // Wire Red/Cyan Payload Button (Tap = Step 1 Init or Step 3 3-in-1 Payload | Long-Press = Diagnostics)
-        btnPayload.setOnClickListener { triggerPayload() }
-        btnPayload.setOnLongClickListener {
+        // Wire Red/Cyan Payload Button when present
+        btnPayload?.setOnClickListener { triggerPayload() }
+        btnPayload?.setOnLongClickListener {
             showControlDrawer()
             true
         }
@@ -127,7 +127,7 @@ object PatchOrchestrator {
 
         sessionReady = false
         syncPayloadVisual()
-        setProgress(0, "#00F5D4", "IDLE · TAP RED \u25B2 ($activeRepo)")
+        setProgress(0, "#00F5D4", "IDLE Â· TAP RED \u25B2 ($activeRepo)")
         log("DEV_HUB v4.1 armed (repo=$activeRepo)")
         startHotCacheAutoSync()
         LocalRepoCache.prewarm(activeRepo) { log(it) }
@@ -165,8 +165,70 @@ object PatchOrchestrator {
         pullHopCount = 0
         repairAttempts = 0
         syncPayloadVisual()
-        setProgress(0, "#00F5D4", "AI SWITCHED · TAP RED \u25B2")
+        setProgress(0, "#00F5D4", "AI SWITCHED Â· TAP RED \u25B2")
         log("AI provider switched -> session gate reset to RED")
+    }
+
+    fun showDiagnostics() {
+        showControlDrawer()
+    }
+
+    fun triggerAutoInit() {
+        if (busy.get()) {
+            flash("LOOP BUSY", currentStatus, "amber")
+            return
+        }
+        runStep1SessionInit()
+    }
+
+    fun triggerAutoPrompt(userText: String) {
+        val clean = userText.trim()
+        if (clean.isEmpty()) return
+        if (busy.get()) {
+            flash("LOOP BUSY", currentStatus, "amber")
+            return
+        }
+        sessionReady = true
+        runStep3InjectPayload(clean)
+    }
+
+    fun submitVoicePatch(instruction: String, onVoiceFeedback: ((String) -> Unit)? = null) {
+        val clean = instruction.trim()
+        if (clean.isEmpty()) return
+        if (busy.get()) {
+            flash("PATCH BUSY", currentStatus, "amber")
+            onVoiceFeedback?.invoke("Patch loop is already busy: $currentStatus")
+            return
+        }
+        busy.set(true)
+        sessionReady = true
+        pullHopCount = 0
+        repairAttempts = 0
+        setProgress(32, "#A855F7", "VOICE PATCH: ${clean.take(28)}")
+        log("Voice -> Direct API v5.0 patch ($activeRepo): $clean")
+        DirectApiPatchLoop.runPrompt(
+            io = io,
+            activity = activityRef,
+            repo = activeRepo,
+            userPrompt = clean,
+            isTradeQuery = false,
+            onLog = { log(it) },
+            onProgress = { pct, hex, label -> setProgress(pct, hex, label) },
+            onPatch = { rawPatch ->
+                onVoiceFeedback?.invoke("Patch generated via Gemini 4 and applying to $activeRepo now.")
+                handleAiPatch(rawPatch)
+            },
+            onReply = { reply ->
+                busy.set(false)
+                setProgress(100, "#10B981", "VOICE REPLY READY")
+                onVoiceFeedback?.invoke(reply.take(420))
+            },
+            onError = { title, msg ->
+                handleLoopError(title, msg)
+                onVoiceFeedback?.invoke("Patch failed ($title): $msg")
+            },
+            showDialog = false
+        )
     }
 
     fun triggerPayload() {
@@ -188,7 +250,9 @@ object PatchOrchestrator {
         }
     }
 
-    // ---- STEP 1: RED ▲ -> Pull DEV_HUB Init Prompt (Repo Map + Today HotCache) -> READY ----
+    // ---- STEP 1: RED â–² -> Pull DEV_HUB Init Prompt (Repo Map + Today HotCache) -> READY ----
+    private const val USE_DIRECT_API_V5 = true
+
     private fun runStep1SessionInit() {
         busy.set(true)
         pullHopCount = 0
@@ -196,6 +260,17 @@ object PatchOrchestrator {
         lastErrorFingerprint = ""
         setProgress(14, "#00F5D4", "STEP 1: PULLING $activeRepo INIT...")
         flash("RED \u25B2 INIT", "Pulling $activeRepo map + Today Hot Cache...", "red")
+        if (USE_DIRECT_API_V5) {
+            DirectApiPatchLoop.runInit(
+                io = io,
+                repo = activeRepo,
+                onLog = { log(it) },
+                onProgress = { pct, hex, label -> setProgress(pct, hex, label) },
+                onReady = { reply -> handleAiReady(reply) },
+                onError = { title, msg -> handleLoopError(title, msg) }
+            )
+            return
+        }
         log("Step 1: Fetching DEV_HUB prompt pack for $activeRepo")
         updateHotCacheLoop("STEP 1: Fetching $activeRepo init prompt", "")
 
@@ -275,7 +350,7 @@ object PatchOrchestrator {
         return tradeRe.containsMatchIn(low)
     }
 
-    // ---- STEP 3: CYAN ▲ -> Live Trade Telemetry OR Auto-Grep + Deduplicated Slice + 3-in-1 Injection ----
+    // ---- STEP 3: CYAN â–² -> Live Trade Telemetry OR Auto-Grep + Deduplicated Slice + 3-in-1 Injection ----
     private fun runStep3InjectPayload(userPrompt: String) {
         busy.set(true)
         pullHopCount = 0
@@ -285,6 +360,21 @@ object PatchOrchestrator {
 
         barPromptRef?.setText("")
         val isTradeQuery = activeRepo.equals("FFTBOT", ignoreCase = true) && isTradeAnalysisPrompt(userPrompt)
+        if (USE_DIRECT_API_V5) {
+            DirectApiPatchLoop.runPrompt(
+                io = io,
+                activity = activityRef,
+                repo = activeRepo,
+                userPrompt = userPrompt,
+                isTradeQuery = isTradeQuery,
+                onLog = { log(it) },
+                onProgress = { pct, hex, label -> setProgress(pct, hex, label) },
+                onPatch = { patch -> handleAiPatch(patch) },
+                onReply = { reply -> handleNonPatchReply(reply) },
+                onError = { title, msg -> handleLoopError(title, msg) }
+            )
+            return
+        }
 
         if (isTradeQuery) {
             setProgress(44, "#00F5D4", "PULLING LIVE RENDER /trade...")
@@ -303,7 +393,7 @@ object PatchOrchestrator {
                         refreshHotCacheOnce(force = false)
 
                     val tradePayload = buildString {
-                        append("[USER TRADE QUESTION — Live FFTBOT Telemetry]\n")
+                        append("[USER TRADE QUESTION â€” Live FFTBOT Telemetry]\n")
                         append(userPrompt).append("\n\n")
                         append(renderBlock).append("\n")
                         if (hubBlock.isNotBlank()) {
@@ -336,7 +426,7 @@ object PatchOrchestrator {
             try {
                 val autoSliceText = buildAutoSlice(activeRepo, userPrompt)
                 val fullPayload = buildString {
-                    append("[USER INSTRUCTION — Repo: 888znq/").append(activeRepo).append("]\n")
+                    append("[USER INSTRUCTION â€” Repo: 888znq/").append(activeRepo).append("]\n")
                     append(userPrompt).append("\n\n")
                     if (autoSliceText.isNotBlank()) {
                         append("[AUTO-SLICED SOURCE FROM DEV_HUB]\n")
@@ -501,7 +591,7 @@ object PatchOrchestrator {
         io.execute {
             try {
                 val slices = LocalRepoCache.localSliceSpecs(activeRepo, specs)?.also { log("RAM PULL hit (0 GAS)") } ?: DevHubClient.slice(activeRepo, specs, live = true)
-                val msg = "[DEV_HUB SLICE #$pullHopCount — 888znq/$activeRepo]\n$slices\n\nNow output ONLY the final fenced patch block ending with $TOK_END_PATCH."
+                val msg = "[DEV_HUB SLICE #$pullHopCount â€” 888znq/$activeRepo]\n$slices\n\nNow output ONLY the final fenced patch block ending with $TOK_END_PATCH."
                 mainHandler.post {
                     focusAiPaneAndInject(msg, "PATCH")
                 }
@@ -559,7 +649,7 @@ object PatchOrchestrator {
                             topWebViewRef?.loadUrl(DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis())
                             busy.set(false)
                             setProgress(100, "#10B981", "PATCH LOOP COMPLETE (${dt}ms)")
-                            flash("LIVE HOT-APPLY (${dt}ms)", "Top pane reloaded · syncing GitHub in bg", "green")
+                            flash("LIVE HOT-APPLY (${dt}ms)", "Top pane reloaded Â· syncing GitHub in bg", "green")
                             log("PATCH LOOP COMPLETE (HOT-APPLY ${dt}ms): ${files.map { it.path }}")
                             updateHotCacheLoop("HOT-APPLY LIVE (${dt}ms)", "")
                         }
@@ -735,7 +825,7 @@ object PatchOrchestrator {
             if (etagChanged || bootChanged) {
                 mainHandler.post {
                     setProgress(97, "#00F5D4", "LIVE -> RELOADING FFTBOT...")
-                    flash("DEPLOY LIVE · RELOADING", "Detected live switchover ($shortSha)", "cyan")
+                    flash("DEPLOY LIVE Â· RELOADING", "Detected live switchover ($shortSha)", "cyan")
                     topWebViewRef?.clearCache(true)
                     topWebViewRef?.loadUrl(DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis())
                     busy.set(false)
@@ -821,7 +911,7 @@ object PatchOrchestrator {
             if (isLive && (shaMatched || fallbackReady)) {
                 mainHandler.post {
                     setProgress(96, "#00F5D4", "DEPLOY LIVE -> RELOADING FFTBOT...")
-                    flash("DEPLOY LIVE · RELOADING", "Refreshing fftbot-8edi.onrender.com", "cyan")
+                    flash("DEPLOY LIVE Â· RELOADING", "Refreshing fftbot-8edi.onrender.com", "cyan")
                     val reloadUrl = DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis()
                     topWebViewRef?.clearCache(true)
                     topWebViewRef?.loadUrl(reloadUrl)
@@ -1032,7 +1122,7 @@ object PatchOrchestrator {
                             .edit().putString(KEY_ACTIVE_REPO, activeRepo).apply()
                         sessionReady = false
                         syncPayloadVisual()
-                        setProgress(0, "#00F5D4", "REPO: $activeRepo · TAP RED \u25B2")
+                        setProgress(0, "#00F5D4", "REPO: $activeRepo Â· TAP RED \u25B2")
                         LocalRepoCache.prewarm(activeRepo) { log(it) }
                         flash("REPO -> $activeRepo", "Tap Red \u25B2 to init $activeRepo", "cyan")
                     }
@@ -1058,7 +1148,7 @@ object PatchOrchestrator {
                         busy.set(false)
                         sessionReady = false
                         syncPayloadVisual()
-                        setProgress(0, "#00F5D4", "RESET · TAP RED \u25B2")
+                        setProgress(0, "#00F5D4", "RESET Â· TAP RED \u25B2")
                         flash("LOOP RESET", "Gate reset to Red \u25B2", "amber")
                     }
                     7 -> {

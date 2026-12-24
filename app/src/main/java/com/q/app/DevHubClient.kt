@@ -189,26 +189,53 @@ object DevHubClient {
         val istFullFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss 'IST'", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("Asia/Kolkata")
         }
+        fun fmtUsd(v: Double): String =
+            if (v >= 0.0) String.format(Locale.US, "+$%.2f", v) else String.format(Locale.US, "-$%.2f", abs(v))
 
         val bal = j.optDouble("bal", Double.NaN)
+        val cur = j.optString("cur", "USD")
         val stake = j.optDouble("stake", 0.35)
         val autoOn = j.optBoolean("auto", false)
+
         val mg = j.optJSONObject("mg")
-        val mgSteps = mg?.optInt("mgSteps", 0) ?: 0
+        val mgStepsMax = mg?.optInt("mgSteps", 0) ?: 0
         val mgWait = mg?.optInt("mgWait", 0) ?: 0
         val mgMult = mg?.optDouble("mgMult", 2.3) ?: 2.3
-        val mgPair = mg?.optString("pair", "") ?: ""
         val ladderArr = mg?.optJSONArray("ladder")
         val ladder = mutableListOf<Double>()
         if (ladderArr != null) {
             for (i in 0 until ladderArr.length()) ladder.add(ladderArr.optDouble(i, 0.0))
         }
-
         fun mgLabelForStake(amt: Double): String {
             val idx = ladder.indexOfFirst { abs(it - amt) < 0.02 }
             return if (idx >= 0) "MG:$idx (Step ${mgWait + idx + 1})" else "MG:?"
         }
 
+        // Active pair from top object (Render /trade truth)
+        val top = j.optJSONObject("top")
+        val activePair = top?.optString("pair", "").orEmpty().ifBlank { "NONE" }
+        val topLocked = top?.optBoolean("locked", false) ?: false
+        val topType = top?.optString("type", "").orEmpty()
+        val topCount = top?.optInt("c", 0) ?: 0
+        val topPct = top?.optInt("pct", 0) ?: 0
+
+        // Per-pair active MG steps (> 0)
+        val activeMgSteps = mutableListOf<String>()
+        val stepsObj = mg?.optJSONObject("steps")
+        if (stepsObj != null) {
+            val keys = stepsObj.keys()
+            val pairs = mutableListOf<Pair<String, Int>>()
+            while (keys.hasNext()) {
+                val k = keys.next()
+                val st = stepsObj.optInt(k, 0)
+                if (st > 0) pairs.add(k to st)
+            }
+            pairs.sortedByDescending { it.second }.forEach { (k, st) ->
+                activeMgSteps.add("$k:MG$st")
+            }
+        }
+
+        // UTC-Day & Hourly Sessions breakdown
         val sess = j.optJSONObject("sessions")
         val day0Sec = sess?.optLong("day0", 0L) ?: 0L
         val dayStartIst = if (day0Sec > 0L) istFullFmt.format(Date(day0Sec * 1000L)) else "05:30 IST (00:00 UTC)"
@@ -217,73 +244,114 @@ object DevHubClient {
         val count = sess?.optInt("count", wins + losses) ?: (wins + losses)
         val totalPnl = sess?.optDouble("total", 0.0) ?: 0.0
         val wr = if (count > 0) (wins * 100.0 / count) else 0.0
+        val curSessNum = sess?.optInt("cur", 0) ?: 0
+
+        val sessLines = mutableListOf<String>()
+        var activeSessSummary = ""
+        val sessList = sess?.optJSONArray("list")
+        if (sessList != null) {
+            for (i in 0 until sessList.length()) {
+                val s = sessList.optJSONObject(i) ?: continue
+                val num = s.optInt("sess", i + 1)
+                val sw = s.optInt("wins", 0)
+                val sl = s.optInt("losses", 0)
+                val sc = s.optInt("count", sw + sl)
+                val sp = s.optDouble("pnl", 0.0)
+                val isAct = s.optBoolean("active", false) || num == curSessNum
+                val swr = if (sc > 0) (sw * 100.0 / sc) else 0.0
+                val tag = if (isAct) " [ACTIVE]" else ""
+                val line = String.format(Locale.US, "S%d(%dW/%dL %.1f%% %s)%s", num, sw, sl, swr, fmtUsd(sp), tag)
+                sessLines.add(line)
+                if (isAct) activeSessSummary = line
+            }
+        }
 
         val trades = j.optJSONArray("trades")
         val byPair = linkedMapOf<String, Triple<Int, Int, Double>>()
+        val openLines = mutableListOf<String>()
         val recentLines = mutableListOf<String>()
+        var openCount = 0
 
         if (trades != null) {
             for (i in 0 until trades.length()) {
                 val tr = trades.optJSONObject(i) ?: continue
                 val sym = tr.optString("sym", "-")
                 val status = tr.optString("status", "")
-                val profit = tr.optDouble("profit", 0.0)
                 val amt = tr.optDouble("amt", 0.0)
                 val type = tr.optString("type", "")
                 val tMs = tr.optLong("t", 0L)
+                val ts = if (tMs > 0L) istFmt.format(Date(tMs)) else "--:--:--"
 
                 if (status == "WON" || status == "LOST") {
+                    val profit = if (tr.isNull("profit")) 0.0 else tr.optDouble("profit", 0.0)
                     val prev = byPair[sym] ?: Triple(0, 0, 0.0)
                     byPair[sym] = Triple(
                         prev.first + if (status == "WON") 1 else 0,
                         prev.second + if (status == "LOST") 1 else 0,
                         prev.third + profit
                     )
-                }
-
-                if (recentLines.size < 15) {
-                    val ts = if (tMs > 0L) istFmt.format(Date(tMs)) else "--:--:--"
-                    val pStr = if (profit >= 0) String.format(Locale.US, "+$%.2f", profit) else String.format(Locale.US, "-$%.2f", abs(profit))
-                    recentLines.add(
-                        String.format(
-                            Locale.US,
-                            "  %s %s %s $%.2f -> %s [%s, %s]",
-                            ts, sym, type, amt, pStr, status, mgLabelForStake(amt)
+                    if (recentLines.size < 12) {
+                        recentLines.add(
+                            String.format(
+                                Locale.US,
+                                "  %s %s %s $%.2f -> %s [%s, %s]",
+                                ts, sym, type, amt, fmtUsd(profit), status, mgLabelForStake(amt)
+                            )
                         )
+                    }
+                } else {
+                    openCount++
+                    val liveVal = if (tr.isNull("live")) Double.NaN else tr.optDouble("live", Double.NaN)
+                    val liveStr = if (liveVal.isNaN()) "pending" else fmtUsd(liveVal)
+                    val openLine = String.format(
+                        Locale.US,
+                        "  %s %s %s $%.2f -> live %s [OPEN, %s]",
+                        ts, sym, type, amt, liveStr, mgLabelForStake(amt)
                     )
+                    openLines.add(openLine)
+                    if (recentLines.size < 12) recentLines.add(openLine)
                 }
             }
         }
 
-        val pnlStr = if (totalPnl >= 0) String.format(Locale.US, "+$%.2f", totalPnl) else String.format(Locale.US, "-$%.2f", abs(totalPnl))
-        val balStr = if (bal.isNaN()) "N/A" else String.format(Locale.US, "$%.2f", bal)
-        val pairSummary = byPair.entries.joinToString(" | ") { (k, v) ->
-            val ps = if (v.third >= 0) String.format(Locale.US, "+$%.2f", v.third) else String.format(Locale.US, "-$%.2f", abs(v.third))
-            "$k(${v.first}W/${v.second}L $ps)"
-        }
+        val balStr = if (bal.isNaN()) "N/A" else String.format(Locale.US, "$%.2f %s", bal, cur)
+        val pairSummary = byPair.entries
+            .sortedByDescending { it.value.third }
+            .joinToString(" | ") { (k, v) -> "$k(${v.first}W/${v.second}L ${fmtUsd(v.third)})" }
 
         return buildString {
-            append("=== LIVE RENDER /trade (AUTHORITATIVE UTC DAY: ").append(dayStartIst).append(" -> ").append(istFullFmt.format(Date())).append(") ===\n")
-            append("Status: ").append(if (autoOn) "AUTO ON" else "AUTO OFF")
-            append(" | Balance: ").append(balStr)
-            append(" | UTC-Day Net PnL: ").append(pnlStr)
-            append(" | Trades: ").append(count).append(" (W:").append(wins).append(" / L:").append(losses)
-            append(", WR:").append(String.format(Locale.US, "%.2f%%", wr)).append(")\n")
-            append("Active Pair: ").append(mgPair.ifBlank { "-" })
-            append(" | Stake: $").append(String.format(Locale.US, "%.2f", stake))
-            append(" | MG: ").append(mgMult).append("x, wait=").append(mgWait).append(", maxSteps=").append(mgSteps)
-            if (ladder.isNotEmpty()) append(" | Ladder: ").append(ladder.joinToString(", "))
-            append("\n")
-            if (pairSummary.isNotBlank()) append("By Pair (UTC Day): ").append(pairSummary).append("\n")
+            append("=== LIVE RENDER /trade (1:1 SCREEN TRUTH @ ").append(istFullFmt.format(Date())).append(") ===\n")
+            append("Window: ").append(dayStartIst).append(" -> NOW | AUTO: ").append(if (autoOn) "ON" else "OFF").append("\n")
+            append("Balance: ").append(balStr)
+                .append(" | Today UTC PnL: ").append(fmtUsd(totalPnl))
+                .append(" | Settled: ").append(count).append(" (").append(wins).append("W/").append(losses).append("L, WR=")
+                .append(String.format(Locale.US, "%.2f%%", wr)).append(")")
+                .append(" | Open: ").append(openCount).append("\n")
+            if (activeSessSummary.isNotEmpty()) {
+                append("Current Hourly Session: ").append(activeSessSummary).append("\n")
+            }
+            if (sessLines.isNotEmpty()) {
+                append("All Sessions Today: ").append(sessLines.joinToString(" | ")).append("\n")
+            }
+            append("Active Top Pair: ").append(activePair)
+                .append(if (topLocked) " [LOCKED]" else "")
+                .append(if (topType.isNotEmpty()) " ($topType c=$topCount ${topPct}%)" else "")
+                .append(" | Base Stake: $").append(String.format(Locale.US, "%.2f", stake))
+                .append(" | MG: ").append(mgMult).append("x max=").append(mgStepsMax).append(" wait=").append(mgWait).append("\n")
+            if (activeMgSteps.isNotEmpty()) {
+                append("Active Pair MG Steps (>0): ").append(activeMgSteps.take(12).joinToString(", ")).append("\n")
+            }
+            if (openLines.isNotEmpty()) {
+                append("Open Trades Now:\n").append(openLines.joinToString("\n")).append("\n")
+            }
+            if (pairSummary.isNotEmpty()) {
+                append("Pair Breakdown (Best -> Worst): ").append(pairSummary).append("\n")
+            }
             if (recentLines.isNotEmpty()) {
-                append("Latest Trades (newest first):\n")
-                recentLines.forEach { append(it).append("\n") }
-            } else {
-                append("Latest Trades: (none yet in current UTC day)\n")
+                append("Latest Trades:\n").append(recentLines.joinToString("\n"))
             }
         }
     }
-
     fun fetchPromptInit(repo: String = "FFTBOT"): String =
         getText(mapOf("action" to "prompt", "repo" to repo))
 

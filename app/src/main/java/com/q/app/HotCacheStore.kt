@@ -1,6 +1,7 @@
 package com.q.app
 
 import android.content.Context
+import android.os.Looper
 import android.util.Log
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -49,13 +50,35 @@ object HotCacheStore {
             .apply()
     }
 
-    fun updateTodayTrades(context: Context, breakdownText: String) {
+    fun saveTodayRaw(context: Context, liveRenderSummary: String) {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit()
             .putString(KEY_TODAY_DATE, istDateNow())
-            .putString(KEY_TODAY_TRADES, breakdownText.trim().take(6000))
+            .putString(KEY_TODAY_TRADES, liveRenderSummary.trim().take(6000))
             .putString(KEY_TODAY_UPDATED, istTimeNow())
             .apply()
+    }
+
+    fun syncTodayFromRender(context: Context): String? {
+        if (Looper.myLooper() == Looper.getMainLooper()) return null
+        return runCatching {
+            val formatted = DevHubClient.formatRenderTradeSummary(DevHubClient.fetchRenderTrade())
+            saveTodayRaw(context, formatted)
+            formatted
+        }.onFailure {
+            Log.w(TAG, "Direct Render /trade sync failed: ${it.message}")
+        }.getOrNull()
+    }
+
+    // Any legacy caller pushing DEV_HUB summary automatically upgrades to live Render /trade first
+    fun updateTodayTrades(context: Context, breakdownText: String) {
+        if (breakdownText.contains("LIVE RENDER /trade")) {
+            saveTodayRaw(context, breakdownText)
+            return
+        }
+        val live = syncTodayFromRender(context)
+        if (!live.isNullOrBlank()) return
+        saveTodayRaw(context, breakdownText)
     }
 
     fun updateHistory(context: Context, historyText: String) {
@@ -108,8 +131,11 @@ object HotCacheStore {
         }
 
         if (scope == "today" || scope == "all") {
-            val url = prefs.getString(KEY_ENDPOINT_TODAY, "") ?: ""
-            fetchUrlText(url)?.let { updateTodayTrades(context, it) }
+            val freshRender = syncTodayFromRender(context)
+            if (freshRender.isNullOrBlank()) {
+                val url = prefs.getString(KEY_ENDPOINT_TODAY, "") ?: ""
+                fetchUrlText(url)?.let { saveTodayRaw(context, it) }
+            }
         }
         if (scope == "history" || scope == "all") {
             val url = prefs.getString(KEY_ENDPOINT_HISTORY, "") ?: ""
@@ -124,26 +150,17 @@ object HotCacheStore {
 
         val out = JSONObject()
             .put("bot", "FFTBOT")
+            .put("source", "LIVE_RENDER_TRADE_DIRECT")
             .put("scope", scope)
             .put("date_ist", todayIst)
-            .put("today_start_ist", "$todayIst 00:00:00 IST")
+            .put("window_ist", "$todayIst 05:30:00 IST (00:00 UTC) -> NOW")
             .put("last_sync_ist", todayUpdated)
 
         if (scope == "today" || scope == "all") {
-            out.put(
-                "today_trade_breakdown",
-                todayData.ifBlank {
-                    "FFTBOT live trades not yet pushed into HotCache for $todayIst (00:00 IST onward)."
-                }
-            )
+            out.put("today_trade_breakdown", todayData.ifBlank { "Render /trade unavailable." })
         }
         if (scope == "history" || scope == "all") {
-            out.put(
-                "history_records",
-                historyData.ifBlank {
-                    "No FFTBOT historical records cached yet. Wire FFTBOT/DEV_HUB history endpoint to pull older days."
-                }
-            )
+            out.put("history_records", historyData.ifBlank { "No historical records cached yet." })
         }
         if (scope == "patch_loop" || scope == "all") {
             out.put("patch_loop_state", patchState)
@@ -155,7 +172,7 @@ object HotCacheStore {
     fun buildContextSnapshot(context: Context?): String {
         val todayIst = istDateNow()
         if (context == null) {
-            return "=== FFTBOT HOT CACHE ($todayIst, since 00:00 IST) ===\nStatus: Waiting for live sync."
+            return "=== FFTBOT LIVE RENDER SNAPSHOT ($todayIst) ===\nStatus: Waiting for live sync."
         }
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val savedDate = prefs.getString(KEY_TODAY_DATE, todayIst) ?: todayIst
@@ -165,17 +182,12 @@ object HotCacheStore {
         val patchErr = prefs.getString(KEY_PATCH_ERROR, "") ?: ""
 
         return buildString {
-            append("=== FFTBOT HOT CACHE LIVE SNAPSHOT (DATE: ").append(todayIst).append(" | WINDOW: 00:00 IST -> NOW) ===\n")
-            append("Last Sync: ").append(updated).append("\n")
-            append("Today FFTBOT Trade Breakdown:\n")
-            append(
-                todayData.ifBlank {
-                    "(Awaiting live FFTBOT trade sync for today $todayIst 00:00 IST onward; call get_hot_cache('today') for live check.)"
-                }
-            )
+            append("=== FFTBOT LIVE TRADE SNAPSHOT (SOURCE: RENDER /trade | SYNCED: ").append(updated).append(") ===\n")
+            append("NOTE: Always call get_live_trades() when Chandan asks for current numbers so they match the screen 1:1.\n")
+            append(todayData.ifBlank { "(Call get_live_trades() to pull live Render /trade stats.)" })
             append("\n\nPatching Loop Status: ").append(patchState).append("\n")
             append("Latest Patching Loop Error: ").append(patchErr.ifBlank { "None" }).append("\n")
-            append("=== END FFTBOT HOT CACHE ===")
+            append("=== END FFTBOT LIVE SNAPSHOT ===")
         }
     }
 }

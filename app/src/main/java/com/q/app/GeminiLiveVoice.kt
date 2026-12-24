@@ -225,6 +225,7 @@ class GeminiLiveVoice(
     }
 
     private fun sendSetup(webSocket: WebSocket) {
+        if (context != null) HotCacheStore.syncTodayFromRender(context)
         val hotCache = HotCacheStore.buildContextSnapshot(context)
         val a11ySnap = runCatching { HawkeyeDomCache.getHotDomFast(maxAgeMs = 3000L, maxElements = 80) }.getOrNull()
         if (a11ySnap != null) GeminiBrainInspector.onA11yCaptured(a11ySnap)
@@ -438,26 +439,33 @@ class GeminiLiveVoice(
                             "get_live_trades" -> {
                                 ThirdEyeLoopController.startLoop("VOICE: LIVE TRADES", 0)
                                 ThirdEyeLoopController.enterStage(1, "Fetching Render /trade")
-                                postUi { onStatus("LIVE /trade", "Pulling Render telemetry...", "cyan") }
+                                postUi { onStatus("LIVE /trade", "Syncing 1:1 screen truth...", "cyan") }
                                 val tLive = System.currentTimeMillis()
                                 val respObj = JSONObject()
                                 var tradeErr: String? = null
                                 val liveText = runCatching {
-                                    DevHubClient.formatRenderTradeSummary(DevHubClient.fetchRenderTrade())
+                                    val txt = DevHubClient.formatRenderTradeSummary(DevHubClient.fetchRenderTrade())
+                                    if (context != null) HotCacheStore.saveTodayRaw(context, txt)
+                                    txt
                                 }.getOrElse {
                                     tradeErr = it.message ?: "Render /trade failed"
                                     "Render /trade error: $tradeErr"
                                 }
-                                val hcObj = HotCacheStore.queryScope(context, "today")
+                                val screenText = runCatching {
+                                    val rawDom = onCaptureWebDom()
+                                    if (rawDom.isNotBlank()) JSONObject(rawDom).optString("visibleText", "").take(900) else ""
+                                }.getOrDefault("")
                                 GeminiBrainInspector.onHotCacheUpdated(HotCacheStore.buildContextSnapshot(context))
+                                respObj.put("authoritative_source", "LIVE_RENDER_TRADE_1_TO_1_SCREEN_TRUTH")
                                 respObj.put("live_render_trade", liveText)
-                                respObj.put("hot_cache", hcObj)
+                                if (screenText.isNotBlank()) respObj.put("visible_on_screen_now", screenText)
+                                respObj.put("instruction", "Report ONLY these exact live numbers. Clearly distinguish Today UTC Total PnL vs Current Active Hourly Session PnL vs Open Trade unrealized PnL.")
                                 val dtLive = (System.currentTimeMillis() - tLive).coerceAtLeast(1L)
                                 if (tradeErr != null) {
                                     ThirdEyeLoopController.failLoop(1, "RENDER /trade ERROR", tradeErr!!)
                                 } else {
-                                    DevHubClient.emitThirdEyeAsync("OK", "L3", "P14", "E05", "S2", dtLive, "Voice get_live_trades synced (${dtLive}ms)")
-                                    ThirdEyeLoopController.completeLoop("LIVE /trade (${dtLive}ms)")
+                                    DevHubClient.emitThirdEyeAsync("OK", "L3", "P14", "E05", "S2", dtLive, "Voice 1:1 live /trade synced (${dtLive}ms)")
+                                    ThirdEyeLoopController.completeLoop("1:1 LIVE /trade (${dtLive}ms)")
                                 }
                                 responses.put(JSONObject().put("id", id).put("name", name).put("response", respObj))
                             }

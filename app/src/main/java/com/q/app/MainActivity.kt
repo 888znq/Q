@@ -585,7 +585,8 @@ class MainActivity : Activity() {
             "Text Prompt (uses active patch engine)",
             "Hard Reload FFTBOT",
             "Patch Diagnostics & Rollback",
-            "Edit Bot URL"
+            "Edit Bot URL",
+            "Extract / Save AI Chat ($aiName)"
         )
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
             .setTitle("Q v6.0 + Universal AI Pane")
@@ -623,6 +624,11 @@ class MainActivity : Activity() {
                     }
                     10 -> PatchOrchestrator.showDiagnostics()
                     11 -> showTopUrlDialog()
+                    12 -> {
+                        val wv = if (::claudePane.isInitialized) claudePane.currentWebView() else null
+                        if (wv != null) ChatExtractor.extract(this, wv)
+                        else flash("NO AI PANE", "Open AI pane first", "amber")
+                    }
                 }
             }
             .setNegativeButton("Close", null)

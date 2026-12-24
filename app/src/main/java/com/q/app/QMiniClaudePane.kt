@@ -88,6 +88,7 @@ class QMiniClaudePane(
     private val urlBar: EditText
     private val btnGo: TextView
     private val btnReload: TextView
+    private val btnExtract: TextView
     private val btnBotToggle: TextView
     private val btnBarMic: TextView
     private val bottomBar: LinearLayout
@@ -125,6 +126,24 @@ class QMiniClaudePane(
 
         btnGo = iconBtn("\u27A4", "Go") { go() }
         btnReload = iconBtn("\u21BB", "Reload") { current?.reload() }
+        btnExtract = TextView(activity).apply {
+            text = ""
+            contentDescription = "Copy / Save AI chat"
+            gravity = Gravity.CENTER
+            background = buildDockExtractDrawable()
+            layoutParams = LinearLayout.LayoutParams(zpx(30), zpx(30)).apply {
+                marginStart = zpx(4)
+            }
+            setOnClickListener {
+                val web = current
+                if (web != null) ChatExtractor.extract(activity, web)
+                else toast("Open an AI chat first")
+            }
+            setOnLongClickListener {
+                onOpenMenu()
+                true
+            }
+        }
 
         btnBotToggle = TextView(activity).apply {
             text = ""
@@ -170,6 +189,7 @@ class QMiniClaudePane(
             })
             addView(btnGo)
             addView(btnReload)
+            addView(btnExtract)
             addView(btnBotToggle)
             addView(btnBarMic)
         }
@@ -222,6 +242,12 @@ class QMiniClaudePane(
                 lp.height = btnSz
                 b.layoutParams = lp
             }
+        }
+        (btnExtract.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+            lp.width = btnSz
+            lp.height = btnSz
+            lp.marginStart = zpx(4)
+            btnExtract.layoutParams = lp
         }
         (btnBotToggle.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
             lp.width = btnSz
@@ -284,6 +310,82 @@ class QMiniClaudePane(
                 scaling = false
             }
             scaling || ev.pointerCount >= 2
+        }
+    }
+
+    private fun buildDockExtractDrawable(): Drawable {
+        val density = dp
+        return object : Drawable() {
+            private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL
+                color = Color.parseColor("#111827")
+            }
+            private val ringPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 1.25f * density
+                color = Color.parseColor("#38BDF8")
+            }
+            private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 1.25f * density
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                color = Color.parseColor("#E2E8F0")
+            }
+            private val accentPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = 1.1f * density
+                strokeCap = Paint.Cap.ROUND
+                color = Color.parseColor("#38BDF8")
+            }
+
+            override fun draw(canvas: Canvas) {
+                val b = bounds
+                val cx = b.exactCenterX()
+                val cy = b.exactCenterY()
+                val r = (minOf(b.width(), b.height()) / 2f) - (0.9f * density)
+                canvas.drawCircle(cx, cy, r, fillPaint)
+                canvas.drawCircle(cx, cy, r, ringPaint)
+
+                val rad = 1.1f * density
+                val backLeft = cx - r * 0.36f
+                val backTop = cy - r * 0.42f
+                val backRight = cx + r * 0.16f
+                val backBottom = cy + r * 0.22f
+                canvas.drawLine(backLeft, backBottom, backLeft, backTop, accentPaint)
+                canvas.drawLine(backLeft, backTop, backRight, backTop, accentPaint)
+
+                val frontRect = RectF(
+                    cx - r * 0.18f,
+                    cy - r * 0.22f,
+                    cx + r * 0.36f,
+                    cy + r * 0.44f
+                )
+                canvas.drawRoundRect(frontRect, rad, rad, fillPaint)
+                canvas.drawRoundRect(frontRect, rad, rad, strokePaint)
+
+                val lineLeft = frontRect.left + r * 0.12f
+                val lineRight = frontRect.right - r * 0.12f
+                canvas.drawLine(lineLeft, cy - r * 0.02f, lineRight, cy - r * 0.02f, accentPaint)
+                canvas.drawLine(lineLeft, cy + r * 0.18f, lineRight - r * 0.10f, cy + r * 0.18f, accentPaint)
+            }
+
+            override fun setAlpha(alpha: Int) {
+                fillPaint.alpha = alpha
+                ringPaint.alpha = alpha
+                strokePaint.alpha = alpha
+                accentPaint.alpha = alpha
+            }
+
+            override fun setColorFilter(cf: ColorFilter?) {
+                fillPaint.colorFilter = cf
+                ringPaint.colorFilter = cf
+                strokePaint.colorFilter = cf
+                accentPaint.colorFilter = cf
+            }
+
+            @Deprecated("Deprecated in Java")
+            override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
         }
     }
 

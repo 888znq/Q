@@ -747,7 +747,7 @@ class MainActivity : Activity() {
                 }
                 st.textContent =
                   '#tradePill > button[data-q-dock="1"]{' +
-                  'position:relative;flex:0 0 32px!important;width:32px!important;min-width:32px!important;max-width:34px!important;' +
+                  'position:sticky!important;z-index:8!important;flex:0 0 32px!important;width:32px!important;min-width:32px!important;max-width:32px!important;' +
                   'height:100%!important;padding:0!important;margin:0!important;border:none!important;' +
                   'border-left:1px solid var(--edge, rgba(255,255,255,.16))!important;' +
                   'background:var(--surf, #000432)!important;color:#E2E8F0!important;' +
@@ -755,8 +755,9 @@ class MainActivity : Activity() {
                   'cursor:pointer!important;outline:none!important;flex-shrink:0!important;}' +
                   '#tradePill > button[data-q-dock="1"]::after,#tradePill > button[data-q-dock="1"]::before{display:none!important;}' +
                   '#tradePill > button[data-q-dock="1"] svg{width:15px!important;height:15px!important;display:block!important;pointer-events:none!important;}' +
-                  '#tradePill > button#qDockAiBtn{color:#E2E8F0!important;}' +
-                  '#tradePill > button#qDockMicBtn.q-mic-on{background:rgba(255,46,91,.24)!important;color:#FF2E5B!important;box-shadow:inset 0 0 0 1.2px #FF2E5B!important;}';
+                  '#tradePill > button#qDockAiBtn{right:32px!important;color:#E2E8F0!important;box-shadow:-4px 0 8px rgba(0,0,0,.35)!important;}' +
+                  '#tradePill > button#qDockMicBtn{right:0!important;}' +
+                  '#tradePill > button#qDockMicBtn.q-mic-on{background:#2B0C17!important;color:#FF2E5B!important;box-shadow:inset 0 0 0 1.2px #FF2E5B!important;}';
 
                 var AI_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
                   '<path d="M9.5 3.5v3.5M14.5 3.5v3.5M9.5 17v3.5M14.5 17v3.5M3.5 9.5h3.5M3.5 14.5h3.5M17 9.5h3.5M17 14.5h3.5" stroke="#94A3B8" stroke-width="1.7" stroke-linecap="round"/>' +

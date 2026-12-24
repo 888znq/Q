@@ -1,4 +1,7 @@
-param([switch]$BuildOnly)
+param(
+    [switch]$BuildOnly,
+    [switch]$Release
+)
 $ErrorActionPreference = "Stop"
 $QDir = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Set-Location $QDir
@@ -7,37 +10,47 @@ $dump = cmd /c "adb shell dumpsys package com.q.app 2>nul"
 $match = $dump | Select-String -Pattern "versionCode=(\d+)" | Select-Object -First 1
 $curVc = if ($match) { [int]$match.Matches[0].Groups[1].Value } else { 9054 }
 $nextVc = $curVc + 1
-$verName = "local.$nextVc"
+$verName = if ($Release) { "local.$nextVc" } else { "local.$nextVc-fast" }
+$modeLabel = if ($Release) { "RELEASE (R8)" } else { "FAST DEBUG (same keystore)" }
 
-Write-Host "=== Building Q $verName (verCode=$nextVc) ===" -ForegroundColor Cyan
-$gradleArgs = @(
-    "assembleRelease",
-    "-x", "lintVitalAnalyzeRelease",
-    "-PverCode=$nextVc",
-    "-PverName=$verName",
-    "-Dorg.gradle.jvmargs=-Xmx2048m -XX:MaxMetaspaceSize=512m -Dfile.encoding=UTF-8",
-    "-Dorg.gradle.parallel=false",
-    "-Dorg.gradle.workers.max=2",
-    "-Pkotlin.compiler.execution.strategy=in-process"
-)
+Write-Host "=== Building Q $verName (verCode=$nextVc | $modeLabel) ===" -ForegroundColor Cyan
+$sw = [Diagnostics.Stopwatch]::StartNew()
+
+if ($Release) {
+    $gradleArgs = @(
+        "assembleRelease",
+        "-x", "lintVitalAnalyzeRelease",
+        "-PverCode=$nextVc",
+        "-PverName=$verName"
+    )
+    $apk = Join-Path $QDir "app\build\outputs\apk\release\app-release.apk"
+} else {
+    $gradleArgs = @(
+        "assembleDebug",
+        "-PverCode=$nextVc",
+        "-PverName=$verName"
+    )
+    $apk = Join-Path $QDir "app\build\outputs\apk\debug\app-debug.apk"
+}
+
 & .\gradlew.bat @gradleArgs
 if ($LASTEXITCODE -ne 0) { throw "Gradle build failed (exit $LASTEXITCODE)" }
+$buildSec = $sw.Elapsed.TotalSeconds
 
-$apk = Join-Path $QDir "app\build\outputs\apk\release\app-release.apk"
 if (-not (Test-Path $apk)) { throw "APK not found at $apk" }
 $info = Get-Item $apk
-Write-Host ("Built APK: {0} ({1:N1} KB)" -f $info.FullName, ($info.Length / 1KB)) -ForegroundColor Green
+Write-Host ("Built APK in {0:N1}s: {1} ({2:N1} KB)" -f $buildSec, $info.FullName, ($info.Length / 1KB)) -ForegroundColor Green
 
 if ($BuildOnly) { return }
 
 Write-Host "=== Installing over USB (preserving logins) ===" -ForegroundColor Cyan
 & adb install -r $apk
 if ($LASTEXITCODE -ne 0) { throw "adb install failed (exit $LASTEXITCODE)" }
+
 Write-Host "=== Re-verifying Accessibility + Overlay + All Permissions ===" -ForegroundColor Cyan
 $grantScript = Join-Path $PSScriptRoot "adb_grant_all.ps1"
 if (Test-Path $grantScript) {
-    try { & $grantScript -Serial "" } catch { Write-Host "Permission grant warning: $($_.Exception.Message)" -ForegroundColor Yellow }
+    try { & $grantScript -Serial "" -NoLaunch } catch { Write-Host "Permission grant warning: $($_.Exception.Message)" -ForegroundColor Yellow }
 }
-& adb shell am force-stop com.q.app
-& adb shell am start -n com.q.app/.PermGateActivity
-Write-Host "=== DONE: Installed versionCode=$nextVc ===" -ForegroundColor Green
+& adb shell 'am force-stop com.q.app; am start -n com.q.app/.PermGateActivity'
+Write-Host ("=== DONE: Installed versionCode=$nextVc (total {0:N1}s) ===" -f $sw.Elapsed.TotalSeconds) -ForegroundColor Green

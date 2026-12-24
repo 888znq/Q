@@ -12,6 +12,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.RectF
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -29,6 +30,7 @@ import android.view.MotionEvent
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
@@ -70,6 +72,10 @@ class MainActivity : Activity() {
     private var micMode = false
     private var liveVoice: GeminiLiveVoice? = null
     private var topHadError = false
+    @Volatile private var tickChartNormRects: List<RectF> = emptyList()
+    @Volatile private var jsTouchInTickChart: Boolean = false
+    @Volatile private var tickChartNormRects: List<RectF> = emptyList()
+    @Volatile private var jsTouchInTickChart: Boolean = false
     private var flashHideRunnable: Runnable? = null
     private var topStatusHideRunnable: Runnable? = null
     private var autoTestRx: BroadcastReceiver? = null
@@ -608,14 +614,145 @@ class MainActivity : Activity() {
             .show()
     }
 
+    private inner class ChartZoneBridge {
+        @JavascriptInterface
+        fun setRects(csv: String) {
+            if (csv.isBlank()) {
+                tickChartNormRects = emptyList()
+                return
+            }
+            val parsed = ArrayList<RectF>()
+            for (part in csv.split(';')) {
+                val nums = part.split(',')
+                if (nums.size == 4) {
+                    val l = nums[0].toFloatOrNull() ?: continue
+                    val t = nums[1].toFloatOrNull() ?: continue
+                    val r = nums[2].toFloatOrNull() ?: continue
+                    val b = nums[3].toFloatOrNull() ?: continue
+                    if (r > l && b > t) parsed.add(RectF(l, t, r, b))
+                }
+            }
+            tickChartNormRects = parsed
+        }
+
+        @JavascriptInterface
+        fun setTouchInChart(inChart: Boolean) {
+            jsTouchInTickChart = inChart
+        }
+    }
+
+    private fun isPointInTickChart(wv: WebView, x: Float, y: Float): Boolean {
+        val w = wv.width.toFloat()
+        val h = wv.height.toFloat()
+        if (w <= 1f || h <= 1f) return false
+        val nx = x / w
+        val ny = y / h
+        val rects = tickChartNormRects
+        for (r in rects) {
+            if (nx >= r.left && nx <= r.right && ny >= r.top && ny <= r.bottom) return true
+        }
+        return false
+    }
+
+    private fun isEventInTickChart(wv: WebView, ev: MotionEvent): Boolean {
+        if (jsTouchInTickChart) return true
+        val count = ev.pointerCount
+        for (i in 0 until count) {
+            if (isPointInTickChart(wv, ev.getX(i), ev.getY(i))) return true
+        }
+        if (count >= 2) {
+            val mx = (ev.getX(0) + ev.getX(1)) * 0.5f
+            val my = (ev.getY(0) + ev.getY(1)) * 0.5f
+            if (isPointInTickChart(wv, mx, my)) return true
+        }
+        return false
+    }
+
+    private fun injectTickChartZoneTracker(wv: WebView) {
+        val js = """
+            (function(){
+              if (window.__qChartZoneInstalled) {
+                if (window.__qReportChartRects) window.__qReportChartRects();
+                return;
+              }
+              window.__qChartZoneInstalled = true;
+              var SEL = '#tcWrap,#tcCanvas,#canvas-viewport,.tick-chart,[data-tick-chart]';
+              function report() {
+                try {
+                  if (!window.QChartZone) return;
+                  var vw = Math.max(1, window.innerWidth || document.documentElement.clientWidth || 1);
+                  var vh = Math.max(1, window.innerHeight || document.documentElement.clientHeight || 1);
+                  var seen = new Set();
+                  var out = [];
+                  function addEl(el, minW, minH) {
+                    if (!el || seen.has(el)) return;
+                    seen.add(el);
+                    var r = el.getBoundingClientRect();
+                    if (r.width < minW || r.height < minH) return;
+                    if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) return;
+                    out.push(
+                      (Math.max(0, r.left) / vw).toFixed(4) + ',' +
+                      (Math.max(0, r.top) / vh).toFixed(4) + ',' +
+                      (Math.min(vw, r.right) / vw).toFixed(4) + ',' +
+                      (Math.min(vh, r.bottom) / vh).toFixed(4)
+                    );
+                  }
+                  document.querySelectorAll(SEL).forEach(function(el){ addEl(el, 24, 24); });
+                  document.querySelectorAll('canvas').forEach(function(el){ addEl(el, 90, 60); });
+                  window.QChartZone.setRects(out.join(';'));
+                } catch(_) {}
+              }
+              window.__qReportChartRects = report;
+              var tid = null;
+              function sched() {
+                if (tid) return;
+                tid = setTimeout(function(){ tid = null; report(); }, 100);
+              }
+              document.addEventListener('touchstart', function(e){
+                try {
+                  var t = e.target;
+                  var hit = false;
+                  if (t && t.closest) {
+                    if (t.closest(SEL)) {
+                      hit = true;
+                    } else {
+                      var c = t.closest('canvas');
+                      if (c) {
+                        var cr = c.getBoundingClientRect();
+                        if (cr.width >= 90 && cr.height >= 60) hit = true;
+                      }
+                    }
+                  }
+                  if (window.QChartZone) window.QChartZone.setTouchInChart(hit);
+                  report();
+                } catch(_) {}
+              }, { passive: true, capture: true });
+              document.addEventListener('touchend', function(e){
+                if (!e.touches || e.touches.length === 0) {
+                  if (window.QChartZone) window.QChartZone.setTouchInChart(false);
+                }
+              }, { passive: true, capture: true });
+              window.addEventListener('scroll', sched, { passive: true, capture: true });
+              window.addEventListener('resize', sched, { passive: true });
+              if (window.MutationObserver && document.body) {
+                new MutationObserver(sched).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['style', 'class', 'hidden'] });
+              }
+              report();
+            })();
+        """.trimIndent()
+        wv.evaluateJavascript(js, null)
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun attachReflowPinchZoom(wv: WebView) {
         var pinchActive = false; var ignoreUntilUp = false; var dispatchingCancel = false
+        var blockPinchForGesture = false
         var floatZoom = topZoomPct.toFloat(); var lastApplyMs = 0L
         val detector = ScaleGestureDetector(
             this,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
+                    if (blockPinchForGesture) return false
                     pinchActive = true; ignoreUntilUp = true; floatZoom = topZoomPct.toFloat(); lastApplyMs = 0L
                     val now = SystemClock.uptimeMillis()
                     val cancelEv = MotionEvent.obtain(now, now, MotionEvent.ACTION_CANCEL, 0f, 0f, 0)
@@ -624,6 +761,7 @@ class MainActivity : Activity() {
                     return true
                 }
                 override fun onScale(d: ScaleGestureDetector): Boolean {
+                    if (blockPinchForGesture) return false
                     val factor = d.scaleFactor
                     if (!factor.isFinite() || factor <= 0f) return false
                     floatZoom = (floatZoom * factor).coerceIn(MIN_ZOOM_PCT.toFloat(), MAX_ZOOM_PCT.toFloat())
@@ -637,6 +775,10 @@ class MainActivity : Activity() {
                     return true
                 }
                 override fun onScaleEnd(d: ScaleGestureDetector) {
+                    if (blockPinchForGesture) {
+                        pinchActive = false
+                        return
+                    }
                     val rawPct = floatZoom.toInt().coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
                     val finalPct = if (rawPct in 97..103) 100 else rawPct
                     applyReflowZoom(finalPct, persist = true, notifyResize = true)
@@ -647,11 +789,34 @@ class MainActivity : Activity() {
         )
         wv.setOnTouchListener { view, event ->
             if (dispatchingCancel) return@setOnTouchListener false
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    pinchActive = false
+                    ignoreUntilUp = false
+                    blockPinchForGesture = isPointInTickChart(wv, event.x, event.y)
+                }
+                MotionEvent.ACTION_POINTER_DOWN -> {
+                    if (!pinchActive && isEventInTickChart(wv, event)) {
+                        blockPinchForGesture = true
+                    }
+                }
+            }
+
+            if (blockPinchForGesture) {
+                if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
+                    blockPinchForGesture = false
+                    jsTouchInTickChart = false
+                    pinchActive = false
+                    ignoreUntilUp = false
+                }
+                return@setOnTouchListener false
+            }
+
             if (event.pointerCount >= 2) view.parent?.requestDisallowInterceptTouchEvent(true)
             detector.onTouchEvent(event)
             val consume = pinchActive || ignoreUntilUp || event.pointerCount >= 2
             if (event.actionMasked == MotionEvent.ACTION_UP || event.actionMasked == MotionEvent.ACTION_CANCEL) {
-                pinchActive = false; ignoreUntilUp = false
+                pinchActive = false; ignoreUntilUp = false; blockPinchForGesture = false
             }
             consume
         }
@@ -663,7 +828,7 @@ class MainActivity : Activity() {
         val zoomVal = if (clamped == 100) "''" else "($clamped/100)"
         val overflowVal = if (clamped == 100) "''" else "'clip'"
         val resizeJs = if (notifyResize) "window.dispatchEvent(new Event('resize'));" else ""
-        val js = "(function(){var r=document.documentElement;if(r){r.style.zoom=$zoomVal;r.style.overflowX=$overflowVal;}if(window.scrollX){window.scrollTo(0,window.scrollY);}$resizeJs})();"
+        val js = "(function(){var r=document.documentElement;if(r){r.style.zoom=$zoomVal;r.style.overflowX=$overflowVal;}if(window.scrollX){window.scrollTo(0,window.scrollY);}$resizeJs if(window.__qReportChartRects){window.__qReportChartRects();}})();"
         topWebView.evaluateJavascript(js, null)
         if (persist) {
             getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putInt(KEY_TOP_ZOOM, clamped).apply()
@@ -691,6 +856,8 @@ class MainActivity : Activity() {
                 .replace("; wv", "")
                 .replace(Regex("Version/\\d+\\.\\d+\\s*"), "")
         }
+        wv.addJavascriptInterface(ChartZoneBridge(), "QChartZone")
+        wv.addJavascriptInterface(ChartZoneBridge(), "QChartZone")
         CookieManager.getInstance().apply {
             setAcceptCookie(true)
             setAcceptThirdPartyCookies(wv, true)
@@ -719,6 +886,10 @@ class MainActivity : Activity() {
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
                 CookieManager.getInstance().flush()
+                if (view != null) {
+                    injectTickChartZoneTracker(view)
+                    mainHandler.postDelayed({ injectTickChartZoneTracker(view) }, 800L)
+                }
                 if (topZoomPct != 100) {
                     applyReflowZoom(topZoomPct, persist = false, notifyResize = true)
                     mainHandler.postDelayed({ applyReflowZoom(topZoomPct, persist = false, notifyResize = true) }, 700L)

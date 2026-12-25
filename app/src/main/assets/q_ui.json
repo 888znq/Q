@@ -1,3 +1,5 @@
 {
-  "rules": []
+  "rules": [
+    { "match": "FOMO", "text": "HOT-OK", "bg": "#FF2E93", "color": "#FFFFFF" }
+  ]
 }

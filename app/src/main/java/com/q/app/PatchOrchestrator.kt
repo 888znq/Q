@@ -119,6 +119,7 @@ object PatchOrchestrator {
         LocalRepoCache.prewarm(activeRepo) { log(it) }
         flash("REPO -> $activeRepo", GitHubRepoEngine.resolvePreviewUrl(act, activeRepo), "cyan")
         log("Active repo switched -> $activeRepo")
+        DevHubClient.emitThirdEyeAsync("OK", "L1", "P05", "E06", "S1", null, "Active repo switched -> $activeRepo", repo = activeRepo)
         mainHandler.post { runCatching { onActiveRepoChanged?.invoke(activeRepo) } }
     }
 
@@ -278,6 +279,7 @@ object PatchOrchestrator {
             setProgress(100, "#10B981", "VERIFIED LIVE")
             flash("PATCH VERIFIED LIVE", summary.take(76), "green")
             log("PATCH VERIFIED LIVE: $summary | DOM=$domInfo")
+        DevHubClient.emitThirdEyeAsync("OK", "L4", "P20", "E06", "S1", null, "VERIFIED LIVE ($activeRepo): ${summary.take(72)}", repo = activeRepo)
             updateHotCacheLoop("VERIFIED LIVE: $summary", "")
             ThirdEyeLoopController.completeLoop("VERIFIED LIVE")
             emitVoice("[STAGE: PATCH_VERIFIED_LIVE] $summary. $activeRepo finished reloading ($url). Live DOM check: $domInfo. You may now confirm to Chandan that the patch is live.")
@@ -1112,6 +1114,7 @@ object PatchOrchestrator {
                 val fullName = GitHubRepoEngine.fullRepoName(activeRepo)
                 val previewUrl = getActivePreviewUrl()
                 log("Atomic GitHub commit $fullName @ $shortSha (${batch.size} file)")
+                DevHubClient.emitThirdEyeAsync("OK", "L4", "P21", "E07", "S5", null, "Atomic GitHub commit $fullName @ $shortSha (${batch.size}f)", repo = activeRepo)
                 mainHandler.post {
                     setProgress(86, "#10B981", "PUSHED $activeRepo @ $shortSha")
                     flash("PATCHED & PUSHED", "$fullName @ $shortSha (${batch.size} file)", "green")
@@ -1215,6 +1218,7 @@ object PatchOrchestrator {
         setProgress(74, "#F59E0B", "SELF-REPAIR $repairAttempts/$MAX_REPAIR_RETRIES...")
         flash("SELF-REPAIR $repairAttempts/$MAX_REPAIR_RETRIES", "$errCode in $path -> feeding real lines", "amber")
         log("Self-repair $repairAttempts/$MAX_REPAIR_RETRIES: [$errCode] $errMsg")
+        DevHubClient.emitThirdEyeAsync("DRIFT", "L4", "P17", "E05", "S2", null, "Self-repair $repairAttempts/$MAX_REPAIR_RETRIES [$errCode] $path", repo = activeRepo)
         emitVoice("[STAGE: SELF_REPAIR] Render rejected patch ($errCode in $path: ${errMsg.take(110)}). Asking ${activeAiLabel()} to repair (attempt $repairAttempts/$MAX_REPAIR_RETRIES).")
 
         val repairPrompt = buildString {

@@ -837,6 +837,23 @@ class MainActivity : Activity() {
             if (!silent) flash("MIC: NORM", "Background bare-metal voice armed", "green")
         }
         syncGlobalBarState()
+        DevHubClient.emitThirdEyeAsync(
+            "OK", "L1", "P04", "E05", "S1", null,
+            "Mic arbitration -> ${if (ide) "IDE (Gemini 4 Live)" else "NORMAL (FastVoice)"}"
+        )
+        mainHandler.postDelayed({ publishThirdEyeDeviceHeartbeat(force = true) }, 450L)
+    }
+
+    private fun publishThirdEyeDeviceHeartbeat(force: Boolean = false) {
+        DevHubClient.publishDeviceHeartbeatAsync(
+            context = applicationContext,
+            activeRepo = PatchOrchestrator.getActiveRepo(),
+            ideMicMode = ideMicMode,
+            fastVoiceRunning = com.q.app.fastvoice.FastVoiceService.isRunning,
+            aiPaneVisible = ::claudePane.isInitialized && claudePane.isVisible(),
+            repoCount = cachedRepoList.size,
+            force = force
+        )
     }
 
     private fun blendColor(base: Int, overlay: Int, ratio: Float): Int {
@@ -1189,6 +1206,12 @@ class MainActivity : Activity() {
         payloadInput.requestLayout()
         if (::bottomControlsRow.isInitialized) bottomControlsRow.requestLayout()
         syncPayloadBarState(highlightVoice = fromVoice && clean.isNotEmpty())
+        if (fromVoice && clean.isNotEmpty()) {
+            DevHubClient.emitThirdEyeAsync(
+                "OK", "L4", "P16", "E05", "S1", null,
+                "Voice set_prompt (${clean.length}c): ${clean.take(64)}"
+            )
+        }
     }
 
     private fun getPayloadDraft(): String {
@@ -1226,6 +1249,11 @@ class MainActivity : Activity() {
         }
         ThirdEyeLoopController.startLoop("PATCH: ${draft.take(32)}", 0)
         ThirdEyeLoopController.completeStage(0, 0L, draft.take(48))
+        DevHubClient.emitThirdEyeAsync(
+            "OK", "L4", "P16", "E05", "S1", null,
+            "${if (fromVoice) "Voice" else "Tap"} click_payload [${PatchOrchestrator.getActiveRepo()}]: ${draft.take(64)}"
+        )
+        publishThirdEyeDeviceHeartbeat(force = true)
         flash(
             if (fromVoice) "VOICE -> PAYLOAD" else "PAYLOAD FIRED",
             draft.take(56),
@@ -1701,6 +1729,20 @@ class MainActivity : Activity() {
         @JavascriptInterface
         fun pickRepo() {
             mainHandler.post { PatchOrchestrator.showRepoPickerDialog(this@MainActivity) }
+        }
+
+        @JavascriptInterface
+        fun injectRepairPacket(packet: String) {
+            val clean = packet.trim()
+            if (clean.isEmpty()) return
+            mainHandler.post {
+                setPayloadDraft(clean, fromVoice = false)
+                flash("THIRD EYE -> PAYLOAD", "Repair packet drafted (${clean.length}c)", "cyan", 1800L)
+                DevHubClient.emitThirdEyeAsync(
+                    "OK", "L4", "P16", "E05", "S1", null,
+                    "THIRD_EYE repair packet injected (${clean.length}c)"
+                )
+            }
         }
     }
     private fun showQuickMenuDialog() {
@@ -2265,6 +2307,7 @@ class MainActivity : Activity() {
         pausedTheme = null
         com.q.app.projectq.QHotTheme.addListener(hotThemeListener)
         com.q.app.projectq.QAutoUpdater.kickNow(applicationContext)
+        mainHandler.postDelayed({ publishThirdEyeDeviceHeartbeat(force = false) }, 900L)
     }
     override fun onDestroy() {
         flashHideRunnable?.let { mainHandler.removeCallbacks(it) }

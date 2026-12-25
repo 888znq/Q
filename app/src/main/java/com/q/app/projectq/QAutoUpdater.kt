@@ -103,6 +103,7 @@ object QAutoUpdater {
     fun notifyReopened(context: Context) {
         val (code, name) = getInstalledVersion(context)
         Log.i(TAG, "OTA_REOPENED v$name (#$code)")
+        com.q.app.DevHubClient.emitThirdEyeAsync("OK", "L5", "P24", "E10", "S6", null, "Shizuku OTA updated Q to v$name (#$code)")
         mainHandler.post {
             Toast.makeText(
                 context.applicationContext,

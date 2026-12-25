@@ -137,6 +137,9 @@ object DevHubClient {
     }
     private const val THIRD_EYE_FB_URL =
         "https://system-data-bf026-default-rtdb.asia-southeast1.firebasedatabase.app/third_eye_audit/fft/events.json"
+    private const val THIRD_EYE_DEVICE_URL =
+        "https://system-data-bf026-default-rtdb.asia-southeast1.firebasedatabase.app/third_eye_audit/q_device.json"
+    @Volatile private var lastHeartbeatMs: Long = 0L
 
     fun emitThirdEyeAsync(
         level: String,
@@ -145,8 +148,10 @@ object DevHubClient {
         edgeId: String,
         nodeId: String,
         ms: Long? = null,
-        msg: String
+        msg: String,
+        repo: String = ""
     ) {
+        val targetRepo = repo.ifBlank { runCatching { PatchOrchestrator.getActiveRepo() }.getOrDefault("") }
         Thread {
             try {
                 val obj = JSONObject()
@@ -158,9 +163,50 @@ object DevHubClient {
                     .put("edgeId", edgeId)
                     .put("nodeId", nodeId)
                     .put("msg", msg)
+                if (targetRepo.isNotBlank()) obj.put("repo", targetRepo)
                 if (ms != null) obj.put("ms", ms)
                 val media = "application/json; charset=utf-8".toMediaType()
                 val req = Request.Builder().url(THIRD_EYE_FB_URL).post(obj.toString().toRequestBody(media)).build()
+                http.newCall(req).execute().close()
+            } catch (_: Throwable) {}
+        }.start()
+    }
+
+    fun publishDeviceHeartbeatAsync(
+        context: android.content.Context,
+        activeRepo: String,
+        ideMicMode: Boolean,
+        fastVoiceRunning: Boolean,
+        aiPaneVisible: Boolean,
+        repoCount: Int,
+        force: Boolean = false
+    ) {
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastHeartbeatMs) < 3_000L) return
+        lastHeartbeatMs = now
+        val appCtx = context.applicationContext
+        Thread {
+            try {
+                val (verCode, verName) = com.q.app.projectq.QAutoUpdater.getInstalledVersion(appCtx)
+                val istFmt = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("Asia/Kolkata")
+                }
+                val obj = JSONObject()
+                    .put("ts", System.currentTimeMillis())
+                    .put("updatedIst", istFmt.format(Date()))
+                    .put("verCode", verCode)
+                    .put("verName", verName)
+                    .put("activeRepo", activeRepo)
+                    .put("micMode", if (ideMicMode) "ide" else "norm")
+                    .put("fastVoice", fastVoiceRunning)
+                    .put("aiPaneVisible", aiPaneVisible)
+                    .put("repoCount", repoCount)
+                    .put("shizuku", com.q.app.fastvoice.ShizukuShell.isReady())
+                    .put("a11y", MyAccessibilityService.isRunning)
+                    .put("themeBg", com.q.app.projectq.QHotTheme.bgHex())
+                    .put("uiRules", com.q.app.projectq.QHotUi.activeRuleCount())
+                val media = "application/json; charset=utf-8".toMediaType()
+                val req = Request.Builder().url(THIRD_EYE_DEVICE_URL).put(obj.toString().toRequestBody(media)).build()
                 http.newCall(req).execute().close()
             } catch (_: Throwable) {}
         }.start()

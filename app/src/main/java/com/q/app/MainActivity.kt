@@ -332,6 +332,7 @@ class MainActivity : Activity() {
         PatchOrchestrator.onActiveRepoChanged = {
             renderRepoTabs()
             syncGlobalBarState()
+            publishThirdEyeDeviceHeartbeat(force = true)
         }
         HawkeyeEngine.attachActivity(this) { _, _ -> }
         claudePane.start()

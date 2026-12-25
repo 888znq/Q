@@ -220,10 +220,10 @@ object DevHubClient {
             val raw = resp.body?.string().orEmpty()
             val dt = System.currentTimeMillis() - t0
             if (!resp.isSuccessful) {
-                emitThirdEyeAsync("ERR", "L3", "P11", "E06", "S1", dt, "Direct /trade HTTP ${resp.code}")
+                emitThirdEyeAsync("ERR", "L3", "P11", "E06", "S1", dt, "Direct /trade HTTP ${resp.code}", repo = "FFTBOT")
                 throw IllegalStateException("Render /trade HTTP ${resp.code}: ${raw.take(160)}")
             }
-            emitThirdEyeAsync(if (dt <= 250L) "OK" else "DRIFT", "L3", "P11", "E06", "S1", dt, "Direct /trade OK (${dt}ms)")
+            emitThirdEyeAsync(if (dt <= 250L) "OK" else "DRIFT", "L3", "P11", "E06", "S1", dt, "Direct /trade OK (${dt}ms)", repo = "FFTBOT")
             return JSONObject(raw)
         }
     }

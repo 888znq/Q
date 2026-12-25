@@ -43,7 +43,10 @@ class GeminiLiveVoice(
     private val context: Context? = null,
     private val onInspectClaudePane: () -> String = { "{\"error\":\"no_claude_pane\"}" },
     private val onSwitchPane: (pane: String) -> String = { "unsupported" },
-    private val onCancelPatch: () -> String = { "ok" }
+    private val onCancelPatch: () -> String = { "ok" },
+    private val onSetPayloadPrompt: (prompt: String) -> Unit = {},
+    private val onGetPayloadPrompt: () -> String = { "" },
+    private val onClickPayload: () -> String = { "ok" }
 ) {
     companion object {
         private const val TAG = "GeminiLive"
@@ -252,7 +255,17 @@ class GeminiLiveVoice(
             append("=== END LIVE SCREEN SNAPSHOT ===")
         }
 
-        val sysPrompt = baseRules + liveDomBlock
+        val payloadProtocolBlock = """
+
+            === INTERACTIVE PAYLOAD BOX PROTOCOL (HIGHEST PRIORITY) ===
+            1. NEVER execute or send a code patch in one shot when Chandan first describes a change.
+            2. Whenever Chandan asks for a UI/code change, refinement, or improvement, consult briefly in Hindi AND call set_prompt(prompt, exact_values) to write or update the exact self-contained English coding prompt inside his visible Payload text box.
+            3. You can call set_prompt() as many times as Chandan wants to tweak, expand, or correct the prompt — every call visibly updates the text box on screen without firing.
+            4. Call click_payload() ONLY when Chandan explicitly commands you to fire/send it (e.g. "click payload", "payload dabao", "bhej do", "send it", "go", "execute").
+            5. Include EVERY literal hex color, pixel size, target element, and constraint in set_prompt() because the coding AI pane cannot hear our voice chat.
+            === END PAYLOAD BOX PROTOCOL ===
+        """.trimIndent()
+        val sysPrompt = baseRules + liveDomBlock + "\n\n" + payloadProtocolBlock
         GeminiBrainInspector.onSessionSetup(MODEL, sysPrompt, hotCache)
 
         val getLiveTradesDecl = JSONObject()
@@ -265,24 +278,46 @@ class GeminiLiveVoice(
             .put("description", "Capture fresh FFTBOT WebView HTML/CSS/Canvas styles (exact colors, visible text, buttons, chart elements) AND Android Accessibility DOM #nodes, plus push a fresh screenshot frame.")
             .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject()))
 
+        val setPromptDecl = JSONObject()
+            .put("name", "set_prompt")
+            .put("description", "Write or update the self-contained English coding prompt inside Chandan's visible Payload text box WITHOUT sending it. Call this whenever Chandan describes a change or revises the prompt. Never auto-fire; wait for Chandan to say click payload.")
+            .put("parameters", JSONObject()
+                .put("type", "OBJECT")
+                .put("properties", JSONObject()
+                    .put("prompt", JSONObject()
+                        .put("type", "STRING")
+                        .put("description", "Complete, revised English coding prompt for the active repo preserving every exact target and literal value.")
+                    )
+                    .put("exact_values", JSONObject()
+                        .put("type", "STRING")
+                        .put("description", "Optional comma-separated literal values (hex colors, sizes, labels, thresholds).")
+                    )
+                )
+                .put("required", JSONArray().put("prompt"))
+            )
+
+        val clickPayloadDecl = JSONObject()
+            .put("name", "click_payload")
+            .put("description", "Click the PAYLOAD button to execute the exact prompt currently inside Chandan's Payload text box. Call ONLY when Chandan explicitly says to click payload, send, go, or execute.")
+            .put("parameters", JSONObject().put("type", "OBJECT").put("properties", JSONObject()))
+
         val patchRepoDecl = JSONObject()
             .put("name", "patch_fftbot_repo")
-            .put("description", "Send a code patch to the background AI pane (Gemini, Claude, ChatGPT, DeepSeek, etc.) for 888znq/FFTBOT. The AI pane CANNOT hear our voice chat, so include EVERY literal value and preserve the user's EXACT target (NEVER swap 'line' for 'background' or 'border' for 'fill'). Do NOT tell the user the patch is done until you receive [STAGE: PATCH_VERIFIED_LIVE].")
+            .put("description", "Alias for set_prompt: stages the coding prompt into Chandan's visible Payload text box WITHOUT firing. Only click_payload executes it.")
             .put("parameters", JSONObject()
                 .put("type", "OBJECT")
                 .put("properties", JSONObject()
                     .put("instruction", JSONObject()
                         .put("type", "STRING")
-                        .put("description", "Self-contained English coding instruction preserving the exact target (e.g., 'Change the tick chart line color --chart-line to #22C55E, do NOT change background'). NEVER say 'as requested'.")
+                        .put("description", "Self-contained English coding instruction preserving exact target and values.")
                     )
                     .put("exact_values", JSONObject()
                         .put("type", "STRING")
-                        .put("description", "Comma-separated literal values required by the edit (exact hex color, font size, threshold, label text, etc.).")
+                        .put("description", "Comma-separated literal values required by the edit.")
                     )
                 )
-                .put("required", JSONArray().put("instruction").put("exact_values"))
+                .put("required", JSONArray().put("instruction"))
             )
-
         val inspectClaudeDecl = JSONObject()
             .put("name", "inspect_claude_pane")
             .put("description", "Inspect the hidden background AI pane (Gemini, Claude, ChatGPT, DeepSeek, etc.) without leaving FFTBOT: returns active provider, URL, login state, streaming progress, busy state, and latest reply preview.")
@@ -385,6 +420,8 @@ class GeminiLiveVoice(
                 .put(JSONObject().put("functionDeclarations", JSONArray()
                     .put(getLiveTradesDecl)
                     .put(inspectDomDecl)
+                    .put(setPromptDecl)
+                    .put(clickPayloadDecl)
                     .put(patchRepoDecl)
                     .put(readCodeDecl)
                     .put(askProDecl)
@@ -520,51 +557,92 @@ class GeminiLiveVoice(
                                     .put("vision_frames_sent", GeminiBrainInspector.visionFramesSent)
                                 responses.put(JSONObject().put("id", id).put("name", name).put("response", respObj))
                             }
-                            "patch_fftbot_repo" -> {
-                                val baseInstr = args.optString("instruction", "").trim()
+                            "set_prompt", "patch_fftbot_repo" -> {
+                                val baseInstr = args.optString("prompt", "").ifBlank {
+                                    args.optString("instruction", "")
+                                }.trim()
                                 val exactVals = args.optString("exact_values", "").trim()
-                                val instruction = if (exactVals.isNotEmpty() && !baseInstr.contains(exactVals, ignoreCase = true)) {
+                                val draft = if (exactVals.isNotEmpty() && !baseInstr.contains(exactVals, ignoreCase = true)) {
                                     "$baseInstr (EXACT VALUES: $exactVals)"
                                 } else {
                                     baseInstr
                                 }
-                                if (PatchOrchestrator.isBusy()) {
+                                if (draft.isEmpty()) {
                                     responses.put(JSONObject()
                                         .put("id", id).put("name", name)
-                                        .put("response", JSONObject()
-                                            .put("status", "already_running")
-                                            .put("note", "Patch is already in progress. Do not call patch_fftbot_repo again.")
-                                        )
-                                    )
-                                } else if (instruction.isEmpty()) {
-                                    ThirdEyeLoopController.failLoop(0, "EMPTY PATCH INSTRUCTION", "Gemini 4 Live sent an empty patch instruction.")
-                                    responses.put(JSONObject()
-                                        .put("id", id).put("name", name)
-                                        .put("response", JSONObject().put("status", "error").put("reason", "Empty patch instruction"))
+                                        .put("response", JSONObject().put("status", "error").put("reason", "Empty prompt"))
                                     )
                                 } else {
-                                    ThirdEyeLoopController.startLoop("PATCH: ${instruction.take(32)}", 0)
-                                    ThirdEyeLoopController.completeStage(0, 0L, instruction.take(48))
-                                    DevHubClient.emitThirdEyeAsync("OK", "L4", "P16", "E05", "S1", 0L, "Voice -> Patch v5.0: ${instruction.take(80)}")
-                                    postUi {
-                                        onStatus("VOICE -> PATCH v5.0", instruction.take(52), "purple")
-                                        onVoicePatch(instruction)
-                                    }
-                                    val aiName = PatchOrchestrator.activeAiLabel()
                                     val targetRepo = PatchOrchestrator.getActiveRepo()
+                                    postUi {
+                                        onSetPayloadPrompt(draft)
+                                        onStatus("DRAFT IN PAYLOAD BOX", draft.take(56), "cyan")
+                                    }
                                     responses.put(JSONObject()
                                         .put("id", id).put("name", name)
                                         .put("response", JSONObject()
-                                            .put("status", "sent_to_ai_pane")
+                                            .put("status", "drafted_in_payload_box")
                                             .put("repo", targetRepo)
-                                            .put("model", if (PatchOrchestrator.isUsingClaudePane()) aiName else GeminiApiClient.MODEL_PRO)
-                                            .put("instruction", instruction)
-                                            .put("instruction_to_voice", "Tell Chandan in 3-5 Hindi words that you sent the $targetRepo patch to $aiName. Do NOT say it is done until [STAGE: PATCH_VERIFIED_LIVE] arrives.")
+                                            .put("prompt", draft)
+                                            .put("instruction_to_voice", "Tell Chandan briefly in Hindi that the prompt is updated in the Payload box and ask if he wants to tweak it or click payload. Do NOT claim it has been sent.")
                                         )
                                     )
                                 }
                             }
-                            "read_repo_code" -> {
+                            "click_payload" -> {
+                                val (draft, aiName) = run {
+                                    if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+                                        runCatching { onGetPayloadPrompt().trim() }.getOrDefault("") to
+                                            runCatching { PatchOrchestrator.activeAiLabel() }.getOrDefault("AI")
+                                    } else {
+                                        var d = ""
+                                        var a = "AI"
+                                        val latch = java.util.concurrent.CountDownLatch(1)
+                                        postUi {
+                                            d = runCatching { onGetPayloadPrompt().trim() }.getOrDefault("")
+                                            a = runCatching { PatchOrchestrator.activeAiLabel() }.getOrDefault("AI")
+                                            latch.countDown()
+                                        }
+                                        runCatching { latch.await(500L, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                                        d to a
+                                    }
+                                }
+                                val targetRepo = PatchOrchestrator.getActiveRepo()
+                                when {
+                                    PatchOrchestrator.isBusy() -> {
+                                        responses.put(JSONObject()
+                                            .put("id", id).put("name", name)
+                                            .put("response", JSONObject()
+                                                .put("status", "already_running")
+                                                .put("note", "Patch loop is already running. Call cancel_patch if stuck.")
+                                            )
+                                        )
+                                    }
+                                    draft.isEmpty() -> {
+                                        responses.put(JSONObject()
+                                            .put("id", id).put("name", name)
+                                            .put("response", JSONObject()
+                                                .put("status", "empty_payload_box")
+                                                .put("instruction_to_voice", "Tell Chandan in Hindi that the Payload box is empty so nothing was sent.")
+                                            )
+                                        )
+                                    }
+                                    else -> {
+                                        DevHubClient.emitThirdEyeAsync("OK", "L4", "P16", "E05", "S1", 0L, "Voice -> Click Payload: ${draft.take(80)}")
+                                        postUi { onClickPayload() }
+                                        responses.put(JSONObject()
+                                            .put("id", id).put("name", name)
+                                            .put("response", JSONObject()
+                                                .put("status", "payload_fired")
+                                                .put("repo", targetRepo)
+                                                .put("model", if (PatchOrchestrator.isUsingClaudePane()) aiName else GeminiApiClient.MODEL_PRO)
+                                                .put("prompt", draft)
+                                                .put("instruction_to_voice", "Tell Chandan in 3-5 Hindi words that you clicked Payload and sent it to $aiName. Do NOT say it is done until [STAGE: PATCH_VERIFIED_LIVE] arrives.")
+                                            )
+                                        )
+                                    }
+                                }
+                            }                            "read_repo_code" -> {
                                 val q = args.optString("query", "").trim()
                                 val targetRepo = PatchOrchestrator.getActiveRepo()
                                 val snippet = runCatching {

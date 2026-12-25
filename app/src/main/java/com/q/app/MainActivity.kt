@@ -56,6 +56,7 @@ class MainActivity : Activity() {
         private const val PREFS_NAME = "q_cutter_workspace_v1"
         private const val KEY_TOP_URL = "top_url"
         private const val KEY_TOP_ZOOM = "top_zoom_pct"
+        private const val KEY_IDE_MIC_MODE = "ide_mic_mode"
         private const val DEFAULT_TOP_URL = "https://fftbot-8edi.onrender.com/"
 
         const val DEFAULT_LIVE_MODEL = Gemini4LiveConfig.DEFAULT_MODEL
@@ -80,30 +81,24 @@ class MainActivity : Activity() {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
-    private var isIdeMode = false
+    private var isIdeMode = true
+    private var ideMicMode = false
     private var topWebLoaded = false
     private var cachedRepoList: List<GitHubRepoEngine.RepoEntry> = emptyList()
 
     private lateinit var stageBox: FrameLayout
-    private lateinit var normalStage: LinearLayout
-    private lateinit var normalStatusBadge: TextView
-    private lateinit var normalHeardText: TextView
-    private lateinit var normalResultText: TextView
-    private lateinit var normalMicToggleBtn: TextView
 
     private lateinit var globalBar: LinearLayout
-    private lateinit var btnModeToggle: TextView
-    private lateinit var normalBarGroup: LinearLayout
-    private lateinit var normalBarTicker: TextView
-    private lateinit var ideBarGroup: LinearLayout
     private lateinit var repoTabsRow: LinearLayout
     private lateinit var globalAiBtn: TextView
-    private lateinit var fomoJumpBtn: TextView
+    private lateinit var reposRowWrap: LinearLayout
     private lateinit var ideReposRow: android.widget.HorizontalScrollView
     private lateinit var bottomControlsRow: LinearLayout
     private lateinit var repoEndDivider: View
     private lateinit var eyeBtn: TextView
     private lateinit var globalMicBtn: TextView
+    private lateinit var payloadInput: android.widget.EditText
+    private lateinit var payloadSendBtn: TextView
     private var lastGlobalBarW = 0
     private var dp = 1f
     private var topZoomPct = 100
@@ -201,9 +196,6 @@ class MainActivity : Activity() {
         }
         stageBox.addView(topWebView)
 
-        // 1A. Bare-Metal NORMAL Mode Stage (default on app open, zero startup prompt)
-        normalStage = buildNormalModeStage()
-        stageBox.addView(normalStage)
 
         // 1B. Hidden Universal AI Pane (toggled inside stageBox so Global Bar stays accessible)
         claudePane = QMiniClaudePane(
@@ -241,7 +233,7 @@ class MainActivity : Activity() {
 
         // 3. Auto-hiding Top Status Pill
         topStatusPill = TextView(this).apply {
-            text = "NORMAL MODE ARMED"
+            text = "IDE READY"
             textSize = 10f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
@@ -347,9 +339,9 @@ class MainActivity : Activity() {
 
         setContentView(root)
 
-        // Listen to live offline FastVoice updates for Normal mode UI
+        // Listen to background FastVoice state so Universal Mic button reflects live status
         com.q.app.fastvoice.FastVoiceService.onUiUpdate = {
-            mainHandler.post { updateNormalVoiceUi() }
+            mainHandler.post { syncGlobalBarState() }
         }
 
         // Warm cached repo list & refresh from GitHub in background
@@ -357,15 +349,18 @@ class MainActivity : Activity() {
         renderRepoTabs()
         refreshGitHubRepoTabsAsync(silent = true)
 
-        // Default startup mode = NORMAL (QFomo bare-metal armed, zero startup prompt, zero mic conflict)
-        setAppMode(ide = false, silent = true)
+        // Homescreen is ALWAYS IDE; Universal Mic defaults to background NORM (persisted)
+        isIdeMode = true
+        topWebView.visibility = View.VISIBLE
+        ideMicMode = prefs.getBoolean(KEY_IDE_MIC_MODE, false)
+        setUniversalMicMode(ide = ideMicMode, silent = true)
         syncMicBtn()
         Thread({
             runCatching { com.q.app.fastvoice.CommandRegistry.init(applicationContext) }
-            if (!isIdeModeActive) {
+            if (!ideMicMode) {
                 runCatching { com.q.app.fastvoice.FastVoiceService.startSafely(applicationContext) }
             }
-            mainHandler.post { updateNormalVoiceUi() }
+            mainHandler.post { syncGlobalBarState() }
         }, "QFomoWarm").start()
 
         val rx = object : BroadcastReceiver() {
@@ -384,12 +379,11 @@ class MainActivity : Activity() {
                             val st = intent?.getIntExtra("stage", 2) ?: 2
                             ThirdEyeLoopController.runPreview(st)
                         }
-                        "mode_ide" -> setAppMode(ide = true)
-                        "mode_norm" -> setAppMode(ide = false)
+                        "mode_ide", "mic_ide" -> setUniversalMicMode(ide = true)
+                        "mode_norm", "mic_norm" -> setUniversalMicMode(ide = false)
                         "switch_repo" -> {
                             val r = intent?.getStringExtra("repo").orEmpty().trim()
                             if (r.isNotEmpty()) {
-                                if (!isIdeMode) setAppMode(ide = true, silent = true)
                                 topWebLoaded = true
                                 PatchOrchestrator.switchActiveRepo(r)
                                 renderRepoTabs()
@@ -403,11 +397,17 @@ class MainActivity : Activity() {
                                 "verCode=$vc|verName=$vn|shizuku=${com.q.app.fastvoice.ShizukuShell.isReady()}|themeBg=${com.q.app.projectq.QHotTheme.bgHex()}|uiRules=${com.q.app.projectq.QHotUi.activeRuleCount()}"
                             )
                         }
+                        "set_payload" -> {
+                            val txt = intent?.getStringExtra("text").orEmpty()
+                            setPayloadDraft(txt, fromVoice = true)
+                        }
+                        "clear_payload" -> setPayloadDraft("", fromVoice = false)
+                        "click_payload" -> firePayloadDraft(fromVoice = false)
                         "dump_state" -> {
                             val names = cachedRepoList.joinToString(",") { it.name }
                             android.util.Log.i(
                                 "Q_STATE",
-                                "ide=$isIdeMode|activeRepo=${PatchOrchestrator.getActiveRepo()}|fv=${com.q.app.fastvoice.FastVoiceService.isRunning}|aiVis=${if (::claudePane.isInitialized) claudePane.isVisible() else false}|repoCount=${cachedRepoList.size}|repos=$names"
+                                "ide=$isIdeMode|mic=${if (ideMicMode) "ide" else "norm"}|activeRepo=${PatchOrchestrator.getActiveRepo()}|fv=${com.q.app.fastvoice.FastVoiceService.isRunning}|aiVis=${if (::claudePane.isInitialized) claudePane.isVisible() else false}|repoCount=${cachedRepoList.size}|payloadLen=${if (::payloadInput.isInitialized) payloadInput.text?.length ?: 0 else -1}|payloadH=${if (::payloadInput.isInitialized) payloadInput.height else -1}|repos=$names"
                             )
                         }
                     }
@@ -428,154 +428,22 @@ class MainActivity : Activity() {
             com.q.app.projectq.QAutoUpdater.notifyReopened(applicationContext)
         }
 
-        // Defer loading IDE WebView until IDE mode is selected so NORMAL mode launches bare-metal
-        if (isIdeMode) {
-            topWebLoaded = true
-            showTopStatus("LOADING ${shortHost(savedTopUrl)}...", isError = false, autoHideMs = 0L)
-            hardLoadTopUrl(savedTopUrl)
-        }
+        // Always load IDE active repo preview immediately on startup
+        topWebLoaded = true
+        val startUrl = PatchOrchestrator.getActivePreviewUrl().ifBlank { savedTopUrl }
+        showTopStatus("LOADING ${PatchOrchestrator.getActiveRepo()}...", isError = false, autoHideMs = 0L)
+        hardLoadTopUrl(startUrl)
     }
-
-    private fun buildNormalModeStage(): LinearLayout {
-        val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(com.q.app.projectq.QHotTheme.bg)
-            setPadding(px(20), px(28), px(20), px(20))
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-
-        val title = TextView(this).apply {
-            text = "Q · NORMAL MODE"
-            textSize = 20f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#00FF85"))
-            gravity = Gravity.CENTER
-        }
-        box.addView(title)
-
-        normalStatusBadge = TextView(this).apply {
-            text = "BARE-METAL OFFLINE VOICE ARMED"
-            textSize = 10f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#000432"))
-            background = roundedBg("#00FF85", "#00FF85", 99f)
-            setPadding(px(12), px(4), px(12), px(4))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = px(10) }
-        }
-        box.addView(normalStatusBadge)
-
-        val feedCard = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg("#0B1045", "#1E2A78", 12f)
-            setPadding(px(14), px(12), px(14), px(12))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = px(20) }
-        }
-        normalHeardText = TextView(this).apply {
-            text = "Heard: (listening...)"
-            textSize = 12f
-            typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#EEF4FF"))
-        }
-        normalResultText = TextView(this).apply {
-            text = "Say any command (e.g. 'flash on', 'open camera', 'play <song>')"
-            textSize = 11f
-            typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#93A6C8"))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = px(6) }
-        }
-        feedCard.addView(normalHeardText)
-        feedCard.addView(normalResultText)
-        box.addView(feedCard)
-
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = px(18) }
-        }
-
-        val btnDash = TextView(this).apply {
-            text = "⚡ FOMO DASHBOARD & TASKS"
-            textSize = 11f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#000432"))
-            background = roundedBg("#00F5D4", "#00F5D4", 10f)
-            gravity = Gravity.CENTER
-            setPadding(px(14), px(11), px(14), px(11))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f).apply {
-                marginEnd = px(8)
-            }
-            setOnClickListener {
-                startActivity(Intent(this@MainActivity, FomoActivity::class.java))
-            }
-        }
-        btnRow.addView(btnDash)
-
-        normalMicToggleBtn = TextView(this).apply {
-            text = "🎙 VOICE: ON"
-            textSize = 11f
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#00FF85"))
-            background = roundedBg("#0B1045", "#00FF85", 10f)
-            gravity = Gravity.CENTER
-            setPadding(px(12), px(11), px(12), px(11))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-            setOnClickListener {
-                if (com.q.app.fastvoice.FastVoiceService.isRunning) {
-                    com.q.app.fastvoice.FastVoiceService.stop(this@MainActivity)
-                    flash("FASTVOICE OFF", "Offline mic paused", "amber")
-                } else {
-                    com.q.app.fastvoice.FastVoiceService.startSafely(this@MainActivity)
-                    flash("FASTVOICE ON", "Offline bare-metal armed", "green")
-                }
-                mainHandler.postDelayed({ updateNormalVoiceUi() }, 200L)
-            }
-        }
-        btnRow.addView(normalMicToggleBtn)
-        box.addView(btnRow)
-
-        val hint = TextView(this).apply {
-            text = "Tap IDE in the bottom Global Control Bar anytime to switch to multi-repo patching (auto-disables Normal mic)."
-            textSize = 10f
-            typeface = Typeface.MONOSPACE
-            setTextColor(Color.parseColor("#64748B"))
-            gravity = Gravity.CENTER
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = px(18) }
-        }
-        box.addView(hint)
-        return box
-    }
-
     private data class GlobalBarMetrics(
         val rowH: Int,
         val padV: Int,
         val gap: Int,
         val divH: Int,
         val repoBtnW: Int,
+        val repoRem: Int,
+        val repoCount: Int,
+        val eyeW: Int,
         val ctrlBtnW: Int,
-        val normalBtnW: Int,
         val scale: Float
     )
 
@@ -587,16 +455,18 @@ class MainActivity : Activity() {
         }.coerceAtLeast(px(300))
         val s = (topZoomPct / 100f).coerceIn(0.65f, 1.50f)
         val rowH = (34f * dp * s).toInt().coerceIn(px(24), px(48))
-        val padV = (2f * dp * s).toInt().coerceAtLeast(1)
-        val gap = (2f * dp * s).toInt().coerceAtLeast(1)
-        val divH = (2f * dp * s).toInt().coerceIn(px(1), px(3))
+        val padV = (3f * dp * s).toInt().coerceAtLeast(2)
+        val gap = (2f * dp * s).toInt().coerceAtLeast(2)
+        val divH = (1f * dp).toInt().coerceAtLeast(1)
 
         val availW = (screenW - gap * 2).coerceAtLeast(px(240))
-        // Row 2: 4 equal non-repo control buttons spanning the full screen width
-        val ctrlBtnW = ((availW - gap * 3) / 4).coerceAtLeast(px(36))
-        val normalBtnW = (ctrlBtnW * 0.52f).toInt().coerceIn(px(46), px(110))
+        // Row 2: [Flex Rounded Prompt Capsule] + 3 uniform rounded icon tiles [Triangle | NeuralNet | Orb]
+        val maxCtrlW = (availW * 0.125f).toInt().coerceAtLeast(px(36))
+        val ctrlBtnW = (rowH * 1.12f).toInt().coerceIn(px(36), maxCtrlW)
 
-        // Row 1: all visible repo buttons equal width across the full screen (scroll fallback only if >14 repos)
+        // Row 1: exact zero-slack distribution across visible repos + Eye tile pinned at right edge
+        val eyeW = rowH
+        val reposAvailW = (availW - eyeW - gap).coerceAtLeast(px(160))
         val count = when {
             repoCount > 0 -> repoCount
             ::repoTabsRow.isInitialized && repoTabsRow.childCount > 0 -> {
@@ -610,8 +480,17 @@ class MainActivity : Activity() {
             else -> 1
         }
         val minRepoW = px(28)
-        val repoBtnW = ((availW - gap * (count - 1)) / count).coerceAtLeast(minRepoW)
-        return GlobalBarMetrics(rowH, padV, gap, divH, repoBtnW, ctrlBtnW, normalBtnW, s)
+        val usableW = reposAvailW - gap * (count - 1)
+        val repoBtnW: Int
+        val repoRem: Int
+        if (usableW >= count * minRepoW) {
+            repoBtnW = usableW / count
+            repoRem = usableW % count
+        } else {
+            repoBtnW = minRepoW
+            repoRem = 0
+        }
+        return GlobalBarMetrics(rowH, padV, gap, divH, repoBtnW, repoRem, count, eyeW, ctrlBtnW, s)
     }
 
     private fun styleUniformBarTextBtn(tv: TextView, m: GlobalBarMetrics) {
@@ -637,16 +516,24 @@ class MainActivity : Activity() {
         if (!::globalBar.isInitialized) return
         val m = computeGlobalBarMetrics()
 
-        // Row 1 (Top): Repos row
-        if (::ideReposRow.isInitialized) {
-            ideReposRow.setPadding(0, m.padV, 0, m.padV)
-            (ideReposRow.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+        if (::reposRowWrap.isInitialized) {
+            reposRowWrap.setPadding(m.gap, m.padV, m.gap, m.padV)
+            (reposRowWrap.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
                 lp.height = m.rowH + m.padV * 2
+                reposRowWrap.layoutParams = lp
+            }
+        }
+        if (::ideReposRow.isInitialized) {
+            ideReposRow.setPadding(0, 0, 0, 0)
+            (ideReposRow.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.width = 0
+                lp.height = m.rowH
+                lp.weight = 1f
                 ideReposRow.layoutParams = lp
             }
         }
         if (::repoTabsRow.isInitialized) {
-            repoTabsRow.setPadding(m.gap, 0, m.gap, 0)
+            repoTabsRow.setPadding(0, 0, 0, 0)
             var tabCount = 0
             for (i in 0 until repoTabsRow.childCount) {
                 if (repoTabsRow.getChildAt(i).tag == "repo_tab") tabCount++
@@ -655,10 +542,11 @@ class MainActivity : Activity() {
             for (i in 0 until repoTabsRow.childCount) {
                 val child = repoTabsRow.getChildAt(i) as? TextView ?: continue
                 if (child.tag == "repo_tab") {
+                    val idx = seen
                     seen++
                     styleUniformBarTextBtn(child, m)
                     (child.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-                        lp.width = m.repoBtnW
+                        lp.width = m.repoBtnW + if (idx < m.repoRem) 1 else 0
                         lp.height = m.rowH
                         lp.marginEnd = if (seen == tabCount) 0 else m.gap
                         child.layoutParams = lp
@@ -667,7 +555,18 @@ class MainActivity : Activity() {
             }
         }
 
-        // Divider between Row 1 (repos) and Row 2 (controls)
+        if (::eyeBtn.isInitialized) {
+            eyeBtn.text = ""
+            eyeBtn.setPadding(0, 0, 0, 0)
+            (eyeBtn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.width = m.eyeW
+                lp.height = m.rowH
+                lp.marginStart = m.gap
+                eyeBtn.layoutParams = lp
+            }
+            eyeBtn.invalidate()
+        }
+
         if (::repoEndDivider.isInitialized) {
             (repoEndDivider.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
                 lp.width = LinearLayout.LayoutParams.MATCH_PARENT
@@ -676,41 +575,42 @@ class MainActivity : Activity() {
             }
         }
 
-        // Row 2 (Bottom): Non-repo controls row
         if (::bottomControlsRow.isInitialized) {
-            bottomControlsRow.setPadding(m.gap, m.padV, m.gap, m.padV)
+            bottomControlsRow.setPadding(m.gap, m.padV, m.gap, m.padV + px(1))
             (bottomControlsRow.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-                lp.height = m.rowH + m.padV * 2
+                lp.height = LinearLayout.LayoutParams.WRAP_CONTENT
                 bottomControlsRow.layoutParams = lp
             }
         }
 
-        if (::normalBarTicker.isInitialized) {
-            normalBarTicker.textSize = (10f * m.scale).coerceIn(8f, 13f)
+        if (::payloadInput.isInitialized) {
+            payloadInput.textSize = (11f * m.scale).coerceIn(8.5f, 15f)
+            payloadInput.minHeight = m.rowH
         }
-
-        val iconSp = (13f * m.scale).coerceIn(9f, 18f)
-        if (::eyeBtn.isInitialized) {
-            eyeBtn.textSize = iconSp
-            eyeBtn.setPadding(0, 0, 0, 0)
-            (eyeBtn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+        if (::payloadSendBtn.isInitialized) {
+            payloadSendBtn.text = ""
+            payloadSendBtn.setPadding(0, 0, 0, 0)
+            (payloadSendBtn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
                 lp.width = m.ctrlBtnW
                 lp.height = m.rowH
-                lp.marginStart = 0
-                eyeBtn.layoutParams = lp
+                lp.marginStart = m.gap
+                payloadSendBtn.layoutParams = lp
             }
+            payloadSendBtn.invalidate()
         }
         if (::globalAiBtn.isInitialized) {
-            styleUniformBarTextBtn(globalAiBtn, m)
+            globalAiBtn.text = ""
+            globalAiBtn.setPadding(0, 0, 0, 0)
             (globalAiBtn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
                 lp.width = m.ctrlBtnW
                 lp.height = m.rowH
                 lp.marginStart = m.gap
                 globalAiBtn.layoutParams = lp
             }
+            globalAiBtn.invalidate()
         }
         if (::globalMicBtn.isInitialized) {
-            globalMicBtn.textSize = iconSp
+            globalMicBtn.text = ""
             globalMicBtn.setPadding(0, 0, 0, 0)
             (globalMicBtn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
                 lp.width = m.ctrlBtnW
@@ -718,24 +618,7 @@ class MainActivity : Activity() {
                 lp.marginStart = m.gap
                 globalMicBtn.layoutParams = lp
             }
-        }
-        if (::btnModeToggle.isInitialized) {
-            styleUniformBarTextBtn(btnModeToggle, m)
-            (btnModeToggle.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-                lp.width = if (isIdeMode) m.ctrlBtnW else m.normalBtnW
-                lp.height = m.rowH
-                lp.marginStart = m.gap
-                btnModeToggle.layoutParams = lp
-            }
-        }
-        if (::fomoJumpBtn.isInitialized) {
-            styleUniformBarTextBtn(fomoJumpBtn, m)
-            (fomoJumpBtn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-                lp.width = m.normalBtnW
-                lp.height = m.rowH
-                lp.marginStart = m.gap
-                fomoJumpBtn.layoutParams = lp
-            }
+            globalMicBtn.invalidate()
         }
     }
 
@@ -743,52 +626,26 @@ class MainActivity : Activity() {
         val m = computeGlobalBarMetrics()
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(com.q.app.projectq.QHotTheme.bg)
+            setBackgroundColor(Color.parseColor("#070B16"))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
 
-        // ROW 1 (ABOVE): All repo buttons full-width, uniform size (shown in IDE mode)
-        ideReposRow = android.widget.HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            isFillViewport = true
-            visibility = View.GONE
-            setPadding(0, m.padV, 0, m.padV)
+        // Top subtle obsidian glass hairline separating stage from dock
+        bar.addView(View(this).apply {
+            setBackgroundColor(Color.parseColor("#243252"))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                m.rowH + m.padV * 2
+                px(1)
             )
-        }
-        repoTabsRow = LinearLayout(this).apply {
+        })
+
+        // ROW 1 (ABOVE): [Zero-slack rounded repo pills ...] [Custom Eye icon tile at exact right edge]
+        reposRowWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(m.gap, 0, m.gap, 0)
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-        ideReposRow.addView(repoTabsRow)
-        bar.addView(ideReposRow)
-
-        // Clear horizontal boundary between Row 1 (repos) and Row 2 (global controls)
-        repoEndDivider = View(this).apply {
-            contentDescription = "Repos Row Divider"
-            visibility = View.GONE
-            setBackgroundColor(com.q.app.projectq.QHotTheme.accent)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                m.divH
-            )
-        }
-        bar.addView(repoEndDivider)
-
-        // ROW 2 (BELOW): All non-repo global controls, uniform size
-        bottomControlsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL or Gravity.CENTER_HORIZONTAL
             setPadding(m.gap, m.padV, m.gap, m.padV)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
@@ -796,75 +653,120 @@ class MainActivity : Activity() {
             )
         }
 
-        // NORMAL mode strip inside Row 2: live FastVoice status + FOMO jump button
-        normalBarGroup = LinearLayout(this).apply {
+        ideReposRow = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFillViewport = true
+            visibility = View.VISIBLE
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, m.rowH, 1f)
+        }
+        repoTabsRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-        }
-        normalBarTicker = TextView(this).apply {
-            text = "\u26A1 Bare-Metal Voice Ready"
-            textSize = (10f * m.scale).coerceIn(8f, 13f)
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#EEF4FF"))
-            isSingleLine = true
-            ellipsize = TextUtils.TruncateAt.END
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(px(6), 0, px(6), 0)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-            setOnClickListener { startActivity(Intent(this@MainActivity, FomoActivity::class.java)) }
-        }
-        fomoJumpBtn = TextView(this).apply {
-            text = "FOMO"
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#000432"))
-            setBackgroundColor(Color.parseColor("#FFD166"))
-            layoutParams = LinearLayout.LayoutParams(m.normalBtnW, m.rowH).apply { marginStart = m.gap }
-            setOnClickListener { startActivity(Intent(this@MainActivity, FomoActivity::class.java)) }
-        }
-        styleUniformBarTextBtn(fomoJumpBtn, m)
-        normalBarGroup.addView(normalBarTicker)
-        normalBarGroup.addView(fomoJumpBtn)
-        bottomControlsRow.addView(normalBarGroup)
-
-        // IDE mode non-repo controls inside Row 2: [EYE] [AI/MAIN] [GLOBAL MIC] (+ [NORM] right next to it)
-        ideBarGroup = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
+            setPadding(0, 0, 0, 0)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
             )
         }
+        ideReposRow.addView(repoTabsRow)
+        reposRowWrap.addView(ideReposRow)
 
-        val iconSp = (13f * m.scale).coerceIn(9f, 18f)
         eyeBtn = TextView(this).apply {
-            text = "\uD83D\uDC41"
+            text = ""
             contentDescription = "Hide or Unhide Repos"
-            textSize = iconSp
-            gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#000432"))
-            setBackgroundColor(Color.parseColor("#FFD166"))
             setPadding(0, 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(m.ctrlBtnW, m.rowH)
+            background = buildEyeIconDrawable()
+            layoutParams = LinearLayout.LayoutParams(m.eyeW, m.rowH).apply { marginStart = m.gap }
             setOnClickListener { showRepoVisibilityDialog() }
             setOnLongClickListener {
                 PatchOrchestrator.showRepoPickerDialog(this@MainActivity)
                 true
             }
         }
-        ideBarGroup.addView(eyeBtn)
+        reposRowWrap.addView(eyeBtn)
+        bar.addView(reposRowWrap)
 
-        globalAiBtn = TextView(this).apply {
-            text = "AI"
-            contentDescription = "Toggle AI Pane and Multi-Repo Main Page"
+        // Subtle 1dp inner hairline between Row 1 and Row 2
+        repoEndDivider = View(this).apply {
+            contentDescription = "Repos Row Divider"
+            visibility = View.VISIBLE
+            setBackgroundColor(Color.parseColor("#162038"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                m.divH
+            )
+        }
+        bar.addView(repoEndDivider)
+
+        // ROW 2 (BOTTOM BAR): [Rounded Prompt Capsule] [Triangle] [NeuralNet] [AI Orb / Gemini]
+        bottomControlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.BOTTOM
+            setPadding(m.gap, m.padV, m.gap, m.padV + px(1))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            )
+        }
+
+        // 1. Left edge: Auto-expanding Rounded Prompt Capsule
+        payloadInput = android.widget.EditText(this).apply {
+            hint = "Speak or type prompt..."
+            contentDescription = "Payload Prompt Input Box"
+            setHintTextColor(Color.parseColor("#607094"))
+            setTextColor(Color.parseColor("#F1F5FF"))
             typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#000432"))
-            setBackgroundColor(Color.parseColor("#A29BFE"))
+            textSize = (11f * m.scale).coerceIn(8.5f, 15f)
+            isSingleLine = false
+            minLines = 1
+            maxLines = 6
+            gravity = Gravity.CENTER_VERTICAL or Gravity.START
+            isVerticalScrollBarEnabled = true
+            inputType = android.text.InputType.TYPE_CLASS_TEXT or
+                android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or
+                android.text.InputType.TYPE_TEXT_FLAG_CAP_SENTENCES
+            imeOptions = android.view.inputmethod.EditorInfo.IME_FLAG_NO_EXTRACT_UI
+            minHeight = m.rowH
+            setPadding(px(10), px(6), px(10), px(6))
+            background = roundedBg("#0E1528", "#233256", 10f, 1)
+            layoutParams = LinearLayout.LayoutParams(
+                0,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                1f
+            )
+            addTextChangedListener(object : android.text.TextWatcher {
+                override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+                override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {}
+                override fun afterTextChanged(s: android.text.Editable?) {
+                    syncPayloadBarState()
+                }
+            })
+        }
+        bottomControlsRow.addView(payloadInput)
+
+        // 2. Payload Button (Rounded Triangle Tile)
+        payloadSendBtn = TextView(this).apply {
+            text = ""
+            contentDescription = "Fire Payload Prompt"
+            setPadding(0, 0, 0, 0)
+            background = buildPayloadTriangleIconDrawable(active = false)
+            layoutParams = LinearLayout.LayoutParams(m.ctrlBtnW, m.rowH).apply { marginStart = m.gap }
+            setOnClickListener { firePayloadDraft(fromVoice = false) }
+            setOnLongClickListener {
+                setPayloadDraft("", fromVoice = false)
+                flash("PAYLOAD CLEARED", "", "amber", 800L)
+                true
+            }
+        }
+        bottomControlsRow.addView(payloadSendBtn)
+
+        // 3. AI Button (Rounded Neural Network Tile)
+        globalAiBtn = TextView(this).apply {
+            text = ""
+            contentDescription = "Neural Network AI Pane Toggle"
+            setPadding(0, 0, 0, 0)
+            background = buildNeuralNetIconDrawable(active = false)
             layoutParams = LinearLayout.LayoutParams(m.ctrlBtnW, m.rowH).apply { marginStart = m.gap }
             setOnClickListener {
                 if (::claudePane.isInitialized) claudePane.setPaneVisible(!claudePane.isVisible())
@@ -874,39 +776,22 @@ class MainActivity : Activity() {
                 true
             }
         }
-        styleUniformBarTextBtn(globalAiBtn, m)
-        ideBarGroup.addView(globalAiBtn)
+        bottomControlsRow.addView(globalAiBtn)
 
+        // 4. Right edge: Rounded Voice Orb (Normal) <-> Gemini Sparkle (IDE)
         globalMicBtn = TextView(this).apply {
-            text = "\uD83C\uDF99"
-            contentDescription = "Global Patch Assist Mic"
-            textSize = iconSp
-            gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#000432"))
-            setBackgroundColor(Color.parseColor("#FFF4E6"))
+            text = ""
+            contentDescription = "Voice: Normal Mode AI Orb"
             setPadding(0, 0, 0, 0)
+            background = buildAiOrbIconDrawable(armed = true)
             layoutParams = LinearLayout.LayoutParams(m.ctrlBtnW, m.rowH).apply { marginStart = m.gap }
             setOnClickListener { toggleGeminiVoice() }
             setOnLongClickListener {
-                showQuickMenuDialog()
+                startActivity(Intent(this@MainActivity, FomoActivity::class.java))
                 true
             }
         }
-        ideBarGroup.addView(globalMicBtn)
-
-        bottomControlsRow.addView(ideBarGroup)
-
-        // Far-right single toggle: Normal <-> IDE (exact same size as row controls)
-        btnModeToggle = TextView(this).apply {
-            text = "IDE"
-            contentDescription = "Toggle Normal and IDE Mode"
-            typeface = Typeface.MONOSPACE
-            setTypeface(typeface, Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(m.normalBtnW, m.rowH).apply { marginStart = m.gap }
-            setOnClickListener { setAppMode(ide = !isIdeMode) }
-        }
-        styleUniformBarTextBtn(btnModeToggle, m)
-        bottomControlsRow.addView(btnModeToggle)
+        bottomControlsRow.addView(globalMicBtn)
 
         bar.addView(bottomControlsRow)
 
@@ -920,100 +805,476 @@ class MainActivity : Activity() {
         return bar
     }
     private fun setAppMode(ide: Boolean, silent: Boolean = false) {
-        isIdeMode = ide
+        setUniversalMicMode(ide = ide, silent = silent, startLive = false)
+    }
+
+    private fun setUniversalMicMode(ide: Boolean, silent: Boolean = false, startLive: Boolean = false) {
+        isIdeMode = true
+        ideMicMode = ide
         isIdeModeActive = ide
+        getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_IDE_MIC_MODE, ide)
+            .apply()
 
         if (ide) {
-            // IDE mode: auto-disable Normal offline voice so Gemini Live mic never conflicts
+            // IDE Mic mode: stop background FastVoice immediately so Gemini Live owns the mic
             runCatching { com.q.app.fastvoice.FastVoiceService.stop(this) }
-            normalStage.visibility = View.GONE
-            topWebView.visibility = View.VISIBLE
-            normalBarGroup.visibility = View.GONE
-            ideReposRow.visibility = View.VISIBLE
-            repoEndDivider.visibility = View.VISIBLE
-            ideBarGroup.visibility = View.VISIBLE
-            if (!topWebLoaded) {
-                topWebLoaded = true
-                val url = PatchOrchestrator.getActivePreviewUrl()
-                showTopStatus("LOADING ${PatchOrchestrator.getActiveRepo()}...", isError = false, autoHideMs = 0L)
-                hardLoadTopUrl(url)
+            if (startLive) {
+                if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
+                } else if (liveVoice?.isActive() != true) {
+                    startGeminiVoice()
+                }
+            } else if (!silent) {
+                flash("MIC: IDE", "Background voice OFF \u00B7 IDE mic active", "cyan")
             }
-            if (cachedRepoList.isEmpty()) refreshGitHubRepoTabsAsync(silent = true)
-            renderRepoTabs()
-            if (!silent) flash("IDE MODE", "Normal voice OFF · ${PatchOrchestrator.getActiveRepo()} armed", "cyan")
         } else {
-            // NORMAL mode: stop Gemini Live mic & close AI pane, arm QFomo bare-metal voice
+            // Normal Mic mode: stop Gemini Live and arm background FastVoice
             runCatching { liveVoice?.stop() }
-            if (::claudePane.isInitialized && claudePane.isVisible()) {
-                claudePane.setPaneVisible(false)
-            }
-            topWebView.visibility = View.GONE
-            topStatusPill.visibility = View.GONE
-            normalStage.visibility = View.VISIBLE
-            ideReposRow.visibility = View.GONE
-            repoEndDivider.visibility = View.GONE
-            ideBarGroup.visibility = View.GONE
-            normalBarGroup.visibility = View.VISIBLE
             runCatching { com.q.app.fastvoice.FastVoiceService.startSafely(applicationContext) }
-            mainHandler.postDelayed({ updateNormalVoiceUi() }, 250L)
-            if (!silent) flash("NORMAL MODE", "Bare-metal FOMO voice armed", "green")
+            mainHandler.postDelayed({ syncGlobalBarState() }, 300L)
+            if (!silent) flash("MIC: NORM", "Background bare-metal voice armed", "green")
         }
         syncGlobalBarState()
-        applyGlobalBarZoom()
+    }
+
+    private fun blendColor(base: Int, overlay: Int, ratio: Float): Int {
+        val inv = 1f - ratio
+        val r = (Color.red(base) * inv + Color.red(overlay) * ratio).toInt().coerceIn(0, 255)
+        val g = (Color.green(base) * inv + Color.green(overlay) * ratio).toInt().coerceIn(0, 255)
+        val b = (Color.blue(base) * inv + Color.blue(overlay) * ratio).toInt().coerceIn(0, 255)
+        return Color.rgb(r, g, b)
+    }
+
+    private fun buildEyeIconDrawable(): android.graphics.drawable.Drawable =
+        object : android.graphics.drawable.Drawable() {
+            private val fillPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#1D180E")
+                style = android.graphics.Paint.Style.FILL
+            }
+            private val borderPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#F59E0B")
+                alpha = 185
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = 1.2f * dp
+            }
+            private val eyeStroke = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#FCD34D")
+                style = android.graphics.Paint.Style.STROKE
+                strokeCap = android.graphics.Paint.Cap.ROUND
+                strokeJoin = android.graphics.Paint.Join.ROUND
+            }
+            private val pupilPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#FDE68A")
+                style = android.graphics.Paint.Style.FILL
+            }
+
+            override fun draw(canvas: android.graphics.Canvas) {
+                val b = bounds
+                if (b.isEmpty) return
+                val rad = 8f * dp
+                val inset = borderPaint.strokeWidth * 0.5f
+                val rect = android.graphics.RectF(b.left + inset, b.top + inset, b.right - inset, b.bottom - inset)
+                canvas.drawRoundRect(rect, rad, rad, fillPaint)
+                canvas.drawRoundRect(rect, rad, rad, borderPaint)
+
+                val cx = b.exactCenterX()
+                val cy = b.exactCenterY()
+                val w = minOf(b.width(), b.height()) * 0.34f
+                val h = w * 0.64f
+                eyeStroke.strokeWidth = (minOf(b.width(), b.height()) * 0.062f).coerceAtLeast(2.0f)
+
+                val path = android.graphics.Path().apply {
+                    moveTo(cx - w, cy)
+                    quadTo(cx, cy - h * 1.65f, cx + w, cy)
+                    quadTo(cx, cy + h * 1.65f, cx - w, cy)
+                    close()
+                }
+                canvas.drawPath(path, eyeStroke)
+                canvas.drawCircle(cx, cy, h * 0.48f, pupilPaint)
+            }
+
+            override fun setAlpha(alpha: Int) { fillPaint.alpha = alpha }
+            override fun setColorFilter(cf: android.graphics.ColorFilter?) {
+                fillPaint.colorFilter = cf
+                eyeStroke.colorFilter = cf
+            }
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        }
+
+    private fun buildNeuralNetIconDrawable(active: Boolean): android.graphics.drawable.Drawable =
+        object : android.graphics.drawable.Drawable() {
+            private val bgPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(if (active) "#EEF2FF" else "#16142F")
+                style = android.graphics.Paint.Style.FILL
+            }
+            private val borderPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(if (active) "#818CF8" else "#7C6CF6")
+                alpha = if (active) 240 else 175
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = 1.2f * dp
+            }
+            private val fgColor = Color.parseColor(if (active) "#312E81" else "#C4B5FD")
+            private val linePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = fgColor
+                alpha = if (active) 165 else 155
+                style = android.graphics.Paint.Style.STROKE
+                strokeCap = android.graphics.Paint.Cap.ROUND
+            }
+            private val nodePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = if (active) Color.parseColor("#4338CA") else Color.parseColor("#DDD6FE")
+                style = android.graphics.Paint.Style.FILL
+            }
+
+            override fun draw(canvas: android.graphics.Canvas) {
+                val b = bounds
+                if (b.isEmpty) return
+                val rad = 9f * dp
+                val inset = borderPaint.strokeWidth * 0.5f
+                val rect = android.graphics.RectF(b.left + inset, b.top + inset, b.right - inset, b.bottom - inset)
+                canvas.drawRoundRect(rect, rad, rad, bgPaint)
+                canvas.drawRoundRect(rect, rad, rad, borderPaint)
+
+                val cx = b.exactCenterX()
+                val cy = b.exactCenterY()
+                val h = minOf(b.width(), b.height()) * 0.62f
+                val w = minOf(b.width() * 0.64f, h * 1.36f)
+
+                val x0 = cx - w * 0.42f
+                val x1 = cx
+                val x2 = cx + w * 0.42f
+
+                val leftY = floatArrayOf(cy - h * 0.36f, cy, cy + h * 0.36f)
+                val midY = floatArrayOf(cy - h * 0.44f, cy - h * 0.15f, cy + h * 0.15f, cy + h * 0.44f)
+                val rightY = floatArrayOf(cy - h * 0.36f, cy, cy + h * 0.36f)
+
+                linePaint.strokeWidth = (h * 0.046f).coerceAtLeast(1.5f)
+                for (ly in leftY) for (my in midY) canvas.drawLine(x0, ly, x1, my, linePaint)
+                for (my in midY) for (ry in rightY) canvas.drawLine(x1, my, x2, ry, linePaint)
+
+                val r = (h * 0.105f).coerceAtLeast(2.8f)
+                for (ly in leftY) canvas.drawCircle(x0, ly, r, nodePaint)
+                for (my in midY) canvas.drawCircle(x1, my, r, nodePaint)
+                for (ry in rightY) canvas.drawCircle(x2, ry, r, nodePaint)
+            }
+
+            override fun setAlpha(alpha: Int) { bgPaint.alpha = alpha }
+            override fun setColorFilter(cf: android.graphics.ColorFilter?) {
+                bgPaint.colorFilter = cf
+                linePaint.colorFilter = cf
+                nodePaint.colorFilter = cf
+            }
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        }
+
+    private fun buildGeminiStarIconDrawable(live: Boolean): android.graphics.drawable.Drawable =
+        object : android.graphics.drawable.Drawable() {
+            private val bgPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(if (live) "#E11D48" else "#092330")
+                style = android.graphics.Paint.Style.FILL
+            }
+            private val borderPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(if (live) "#FB7185" else "#00F5D4")
+                alpha = if (live) 235 else 210
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = 1.25f * dp
+            }
+            private val glowPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.FILL
+            }
+            private val starPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(if (live) "#FFFFFF" else "#5EEAD4")
+                style = android.graphics.Paint.Style.FILL
+            }
+
+            private fun drawSparkle(canvas: android.graphics.Canvas, cx: Float, cy: Float, r: Float, p: android.graphics.Paint) {
+                val path = android.graphics.Path().apply {
+                    moveTo(cx, cy - r)
+                    quadTo(cx, cy, cx + r, cy)
+                    quadTo(cx, cy, cx, cy + r)
+                    quadTo(cx, cy, cx - r, cy)
+                    quadTo(cx, cy, cx, cy - r)
+                    close()
+                }
+                canvas.drawPath(path, p)
+            }
+
+            override fun draw(canvas: android.graphics.Canvas) {
+                val b = bounds
+                if (b.isEmpty) return
+                val rad = 9f * dp
+                val inset = borderPaint.strokeWidth * 0.5f
+                val rect = android.graphics.RectF(b.left + inset, b.top + inset, b.right - inset, b.bottom - inset)
+                canvas.drawRoundRect(rect, rad, rad, bgPaint)
+                canvas.drawRoundRect(rect, rad, rad, borderPaint)
+
+                val cx = b.exactCenterX()
+                val cy = b.exactCenterY()
+                val r = minOf(b.width(), b.height()) * 0.34f
+
+                glowPaint.shader = android.graphics.RadialGradient(
+                    cx, cy, r * 1.45f,
+                    intArrayOf(
+                        Color.parseColor(if (live) "#88FFFFFF" else "#6600F5D4"),
+                        Color.TRANSPARENT
+                    ),
+                    floatArrayOf(0f, 1f),
+                    android.graphics.Shader.TileMode.CLAMP
+                )
+                canvas.drawCircle(cx, cy, r * 1.45f, glowPaint)
+
+                drawSparkle(canvas, cx - r * 0.10f, cy + r * 0.04f, r, starPaint)
+                drawSparkle(canvas, cx + r * 0.78f, cy - r * 0.56f, r * 0.35f, starPaint)
+            }
+
+            override fun setAlpha(alpha: Int) { bgPaint.alpha = alpha }
+            override fun setColorFilter(cf: android.graphics.ColorFilter?) {
+                bgPaint.colorFilter = cf
+                starPaint.colorFilter = cf
+            }
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        }
+
+    private fun buildAiOrbIconDrawable(armed: Boolean): android.graphics.drawable.Drawable =
+        object : android.graphics.drawable.Drawable() {
+            private val bgPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor("#0A1527")
+                style = android.graphics.Paint.Style.FILL
+            }
+            private val borderPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(if (armed) "#00FF85" else "#FFD166")
+                alpha = 180
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = 1.2f * dp
+            }
+            private val haloPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+            private val corePaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG)
+            private val specPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.WHITE
+                alpha = 200
+            }
+            private val rimPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(if (armed) "#A7FFEB" else "#FFF3BF")
+                alpha = 170
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = 1.5f
+            }
+
+            override fun draw(canvas: android.graphics.Canvas) {
+                val b = bounds
+                if (b.isEmpty) return
+                val rad = 9f * dp
+                val inset = borderPaint.strokeWidth * 0.5f
+                val rect = android.graphics.RectF(b.left + inset, b.top + inset, b.right - inset, b.bottom - inset)
+                canvas.drawRoundRect(rect, rad, rad, bgPaint)
+                canvas.drawRoundRect(rect, rad, rad, borderPaint)
+
+                val cx = b.exactCenterX()
+                val cy = b.exactCenterY()
+                val minD = minOf(b.width(), b.height()).toFloat()
+                val haloR = minD * 0.44f
+                val orbR = minD * 0.30f
+
+                val haloCol = Color.parseColor(if (armed) "#9900FF85" else "#99FFD166")
+                haloPaint.shader = android.graphics.RadialGradient(
+                    cx, cy, haloR,
+                    intArrayOf(haloCol, Color.TRANSPARENT),
+                    floatArrayOf(0.25f, 1f),
+                    android.graphics.Shader.TileMode.CLAMP
+                )
+                canvas.drawCircle(cx, cy, haloR, haloPaint)
+
+                val coreColors = if (armed) {
+                    intArrayOf(
+                        Color.parseColor("#F0FFF9"),
+                        Color.parseColor("#00FF85"),
+                        Color.parseColor("#009E60"),
+                        Color.parseColor("#022C22")
+                    )
+                } else {
+                    intArrayOf(
+                        Color.parseColor("#FFFBEB"),
+                        Color.parseColor("#FFD166"),
+                        Color.parseColor("#C57B14"),
+                        Color.parseColor("#3B2204")
+                    )
+                }
+                corePaint.shader = android.graphics.RadialGradient(
+                    cx - orbR * 0.28f, cy - orbR * 0.28f, orbR * 1.25f,
+                    coreColors,
+                    floatArrayOf(0f, 0.38f, 0.78f, 1f),
+                    android.graphics.Shader.TileMode.CLAMP
+                )
+                canvas.drawCircle(cx, cy, orbR, corePaint)
+                canvas.drawCircle(cx, cy, orbR, rimPaint)
+                canvas.drawCircle(cx - orbR * 0.30f, cy - orbR * 0.30f, orbR * 0.22f, specPaint)
+            }
+
+            override fun setAlpha(alpha: Int) { bgPaint.alpha = alpha }
+            override fun setColorFilter(cf: android.graphics.ColorFilter?) {
+                bgPaint.colorFilter = cf
+                corePaint.colorFilter = cf
+            }
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        }
+
+    private fun buildPayloadTriangleIconDrawable(active: Boolean): android.graphics.drawable.Drawable =
+        object : android.graphics.drawable.Drawable() {
+            private val bgPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                style = android.graphics.Paint.Style.FILL
+            }
+            private val borderPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(if (active) "#6EE7B7" else "#263559")
+                alpha = if (active) 235 else 200
+                style = android.graphics.Paint.Style.STROKE
+                strokeWidth = 1.2f * dp
+            }
+            private val triPaint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.parseColor(if (active) "#041219" else "#7E90B5")
+                style = android.graphics.Paint.Style.FILL
+            }
+
+            override fun draw(canvas: android.graphics.Canvas) {
+                val b = bounds
+                if (b.isEmpty) return
+                val rad = 9f * dp
+                val inset = borderPaint.strokeWidth * 0.5f
+                val rect = android.graphics.RectF(b.left + inset, b.top + inset, b.right - inset, b.bottom - inset)
+                if (active) {
+                    bgPaint.shader = android.graphics.LinearGradient(
+                        rect.left, rect.top, rect.right, rect.bottom,
+                        Color.parseColor("#00FF85"), Color.parseColor("#00D4AA"),
+                        android.graphics.Shader.TileMode.CLAMP
+                    )
+                } else {
+                    bgPaint.shader = null
+                    bgPaint.color = Color.parseColor("#111A30")
+                }
+                canvas.drawRoundRect(rect, rad, rad, bgPaint)
+                canvas.drawRoundRect(rect, rad, rad, borderPaint)
+
+                val cx = b.exactCenterX()
+                val cy = b.exactCenterY()
+                val r = minOf(b.width(), b.height()) * 0.28f
+                triPaint.pathEffect = android.graphics.CornerPathEffect((r * 0.18f).coerceAtLeast(1.5f))
+
+                val path = android.graphics.Path().apply {
+                    moveTo(cx - r * 0.58f, cy - r * 0.84f)
+                    lineTo(cx + r * 0.92f, cy)
+                    lineTo(cx - r * 0.58f, cy + r * 0.84f)
+                    close()
+                }
+                canvas.drawPath(path, triPaint)
+            }
+
+            override fun setAlpha(alpha: Int) { bgPaint.alpha = alpha }
+            override fun setColorFilter(cf: android.graphics.ColorFilter?) {
+                bgPaint.colorFilter = cf
+                triPaint.colorFilter = cf
+            }
+            @Suppress("OVERRIDE_DEPRECATION")
+            override fun getOpacity(): Int = android.graphics.PixelFormat.TRANSLUCENT
+        }
+
+    private fun setPayloadDraft(text: String, fromVoice: Boolean = true) {
+        if (!::payloadInput.isInitialized) return
+        val clean = text.trim()
+        payloadInput.setText(clean)
+        payloadInput.setSelection(clean.length)
+        payloadInput.requestLayout()
+        if (::bottomControlsRow.isInitialized) bottomControlsRow.requestLayout()
+        syncPayloadBarState(highlightVoice = fromVoice && clean.isNotEmpty())
+    }
+
+    private fun getPayloadDraft(): String {
+        if (!::payloadInput.isInitialized) return ""
+        return payloadInput.text?.toString()?.trim().orEmpty()
+    }
+
+    private fun syncPayloadBarState(highlightVoice: Boolean = false) {
+        if (!::payloadInput.isInitialized || !::payloadSendBtn.isInitialized) return
+        val hasText = !payloadInput.text.isNullOrBlank()
+        val strokeHex = when {
+            highlightVoice -> "#00F5D4"
+            hasText -> "#00FF85"
+            else -> "#233256"
+        }
+        payloadInput.background = roundedBg("#0E1528", strokeHex, 10f, if (hasText) 2 else 1)
+        payloadSendBtn.text = ""
+        payloadSendBtn.background = buildPayloadTriangleIconDrawable(active = hasText)
+    }
+
+    private fun firePayloadDraft(fromVoice: Boolean = false): String {
+        val draft = getPayloadDraft()
+        if (draft.isEmpty()) {
+            flash("PAYLOAD EMPTY", "Speak or type a prompt first", "amber", 1400L)
+            return "empty"
+        }
+        if (PatchOrchestrator.isBusy()) {
+            flash("PATCH BUSY", "Wait or cancel active loop", "amber", 1400L)
+            return "already_running"
+        }
+        runCatching {
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? android.view.inputmethod.InputMethodManager
+            imm?.hideSoftInputFromWindow(payloadInput.windowToken, 0)
+            payloadInput.clearFocus()
+        }
+        ThirdEyeLoopController.startLoop("PATCH: ${draft.take(32)}", 0)
+        ThirdEyeLoopController.completeStage(0, 0L, draft.take(48))
+        flash(
+            if (fromVoice) "VOICE -> PAYLOAD" else "PAYLOAD FIRED",
+            draft.take(56),
+            "purple",
+            1600L
+        )
+        PatchOrchestrator.submitVoicePatch(draft) { feedback ->
+            liveVoice?.sendSystemUpdate(feedback)
+        }
+        setPayloadDraft("", fromVoice = false)
+        return "fired"
     }
 
     private fun syncGlobalBarState() {
-        if (!::btnModeToggle.isInitialized) return
-        if (isIdeMode) {
-            btnModeToggle.text = "NORM"
-            btnModeToggle.contentDescription = "Switch to Normal Mode"
-            btnModeToggle.setBackgroundColor(Color.parseColor("#00FF85"))
-            btnModeToggle.setTextColor(Color.parseColor("#000432"))
-        } else {
-            btnModeToggle.text = "IDE"
-            btnModeToggle.contentDescription = "Switch to IDE Mode"
-            btnModeToggle.setBackgroundColor(Color.parseColor("#00F5D4"))
-            btnModeToggle.setTextColor(Color.parseColor("#000432"))
-        }
         if (::globalAiBtn.isInitialized) {
             val aiOpen = ::claudePane.isInitialized && claudePane.isVisible()
-            globalAiBtn.text = if (aiOpen) "MAIN" else "AI"
-            globalAiBtn.contentDescription = if (aiOpen) "Switch to Multi-Repo Main Page" else "Open AI Pane"
-            globalAiBtn.setBackgroundColor(if (aiOpen) Color.parseColor("#FFFFFF") else Color.parseColor("#A29BFE"))
-            globalAiBtn.setTextColor(Color.parseColor("#000432"))
+            globalAiBtn.text = ""
+            globalAiBtn.contentDescription = if (aiOpen) "AI Pane Open (Neural Network)" else "Open AI Pane (Neural Network)"
+            globalAiBtn.background = buildNeuralNetIconDrawable(active = aiOpen)
         }
         if (::globalMicBtn.isInitialized) {
-            if (micMode) {
-                globalMicBtn.setBackgroundColor(Color.parseColor("#FF2E5B"))
-                globalMicBtn.setTextColor(Color.parseColor("#FFFFFF"))
-            } else {
-                globalMicBtn.setBackgroundColor(Color.parseColor("#FFF4E6"))
-                globalMicBtn.setTextColor(Color.parseColor("#000432"))
+            globalMicBtn.text = ""
+            when {
+                micMode -> {
+                    globalMicBtn.background = buildGeminiStarIconDrawable(live = true)
+                    globalMicBtn.contentDescription = "Gemini IDE Live Active (tap for Normal AI Orb)"
+                    globalMicBtn.alpha = 1.0f
+                }
+                ideMicMode -> {
+                    globalMicBtn.background = buildGeminiStarIconDrawable(live = false)
+                    globalMicBtn.contentDescription = "Gemini IDE Mode (tap for Normal AI Orb)"
+                    globalMicBtn.alpha = 1.0f
+                }
+                else -> {
+                    val fvRunning = com.q.app.fastvoice.FastVoiceService.isRunning
+                    globalMicBtn.background = buildAiOrbIconDrawable(armed = fvRunning)
+                    globalMicBtn.contentDescription = if (fvRunning) {
+                        "Normal Mode AI Orb Active (tap for Gemini IDE)"
+                    } else {
+                        "Normal Mode AI Orb Paused (tap for Gemini IDE)"
+                    }
+                    globalMicBtn.alpha = 1.0f
+                }
             }
         }
     }
     private fun updateNormalVoiceUi() {
-        if (!::normalStatusBadge.isInitialized) return
-        val running = com.q.app.fastvoice.FastVoiceService.isRunning
-        val eng = com.q.app.fastvoice.FastVoiceService.engineLabel
-        val heard = com.q.app.fastvoice.FastVoiceService.lastHeard
-        val exec = com.q.app.fastvoice.FastVoiceService.lastExecution
-        val err = com.q.app.fastvoice.FastVoiceService.lastError
-
-        normalStatusBadge.text = if (running) "BARE-METAL ARMED ($eng)" else "OFFLINE VOICE STOPPED"
-        normalStatusBadge.background = roundedBg(
-            if (running) "#00FF85" else "#FFD166",
-            if (running) "#00FF85" else "#FFD166",
-            99f
-        )
-        normalHeardText.text = "Heard: $heard"
-        normalResultText.text = if (err.isNotBlank()) "Err: $err" else exec
-        normalMicToggleBtn.text = if (running) "🎙 VOICE: ON" else "🎙 VOICE: OFF"
-        normalMicToggleBtn.setTextColor(Color.parseColor(if (running) "#00FF85" else "#FFD166"))
-        normalMicToggleBtn.background = roundedBg("#0B1045", if (running) "#00FF85" else "#FFD166", 10f)
-        normalBarTicker.text = if (running) "⚡ $heard" else "⏸ Voice paused (tap FOMO)"
+        syncGlobalBarState()
     }
-
     private fun refreshGitHubRepoTabsAsync(silent: Boolean = false) {
         if (!silent) flash("SYNCING REPOS", "Fetching 888znq repositories...", "cyan")
         Thread({
@@ -1048,10 +1309,10 @@ class MainActivity : Activity() {
         val m = computeGlobalBarMetrics(visible.size.coerceAtLeast(1))
         if (visible.isEmpty()) {
             val emptyLbl = TextView(this).apply {
-                text = "Tap \uD83D\uDC41 to show repos"
+                text = "Tap eye to show repos"
                 textSize = (10f * m.scale).coerceIn(8f, 13f)
                 typeface = Typeface.MONOSPACE
-                setTextColor(Color.parseColor("#FFD166"))
+                setTextColor(Color.parseColor("#FCD34D"))
                 gravity = Gravity.CENTER
                 setPadding(px(8), 0, px(8), 0)
                 setOnClickListener { showRepoVisibilityDialog() }
@@ -1060,28 +1321,38 @@ class MainActivity : Activity() {
             return
         }
 
+        val darkBase = Color.parseColor("#0D1426")
+        val lightText = Color.parseColor("#F8FAFC")
         visible.forEachIndexed { idx, entry ->
             val key = GitHubRepoEngine.shortRepoKey(entry.fullName)
             val isCur = key.equals(activeKey, ignoreCase = true)
             val baseColor = REPO_PALETTE[idx % REPO_PALETTE.size]
+            val tabW = m.repoBtnW + if (idx < m.repoRem) 1 else 0
+
             val tab = TextView(this).apply {
                 tag = "repo_tab"
                 text = entry.name
                 typeface = Typeface.MONOSPACE
                 setTypeface(typeface, Typeface.BOLD)
-                setTextColor(Color.parseColor("#000432"))
+                setTextColor(
+                    if (isCur) Color.parseColor("#050814")
+                    else blendColor(baseColor, lightText, 0.42f)
+                )
                 background = GradientDrawable().apply {
-                    setColor(baseColor)
+                    cornerRadius = 8f * dp
                     if (isCur) {
-                        setStroke(px(2), Color.WHITE)
+                        setColor(baseColor)
+                        setStroke(px(1).coerceAtLeast(2), blendColor(baseColor, Color.WHITE, 0.65f))
+                    } else {
+                        setColor(blendColor(darkBase, baseColor, 0.16f))
+                        setStroke(px(1), blendColor(darkBase, baseColor, 0.48f))
                     }
                 }
-                alpha = if (isCur) 1.0f else 0.72f
-                layoutParams = LinearLayout.LayoutParams(m.repoBtnW, m.rowH).apply {
+                alpha = 1.0f
+                layoutParams = LinearLayout.LayoutParams(tabW, m.rowH).apply {
                     marginEnd = if (idx == visible.lastIndex) 0 else m.gap
                 }
                 setOnClickListener {
-                    if (!isIdeMode) setAppMode(ide = true, silent = true)
                     if (::claudePane.isInitialized && claudePane.isVisible()) {
                         claudePane.setPaneVisible(false)
                     }
@@ -1307,19 +1578,13 @@ class MainActivity : Activity() {
     }
 
     private fun toggleGeminiVoice() {
-        if (!isIdeMode) setAppMode(ide = true, silent = true)
         val existing = liveVoice
-        if (existing != null && existing.isActive()) {
-            existing.stop()
+        if (ideMicMode || (existing != null && existing.isActive())) {
+            setUniversalMicMode(ide = false, silent = false, startLive = false)
             return
         }
-        if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
-            return
-        }
-        startGeminiVoice()
+        setUniversalMicMode(ide = true, silent = false, startLive = true)
     }
-
     private fun startGeminiVoice() {
         flash("GEMINI 4 LIVE", "Connecting voice + screen vision...", "purple", 1200L)
         Thread {
@@ -1358,7 +1623,19 @@ class MainActivity : Activity() {
                             obj.put("paneVisible", claudePane.isVisible())
                             obj.put("sessionNumber", claudePane.currentSessionNumber())
                         }
-                        obj.put("activeProvider", PatchOrchestrator.activeAiLabel())
+                        val activeLbl = if (Looper.myLooper() == Looper.getMainLooper()) {
+                            runCatching { PatchOrchestrator.activeAiLabel() }.getOrDefault("AI")
+                        } else {
+                            var lbl = "AI"
+                            val latch = java.util.concurrent.CountDownLatch(1)
+                            mainHandler.post {
+                                lbl = runCatching { PatchOrchestrator.activeAiLabel() }.getOrDefault("AI")
+                                latch.countDown()
+                            }
+                            runCatching { latch.await(400L, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                            lbl
+                        }
+                        obj.put("activeProvider", activeLbl)
                         obj.put("patchEngine", if (PatchOrchestrator.isUsingClaudePane()) "ai_pane" else "direct_gemini_api")
                         obj.put("orchestratorBusy", PatchOrchestrator.isBusy())
                         obj.toString()
@@ -1372,6 +1649,15 @@ class MainActivity : Activity() {
                     },
                     onCancelPatch = {
                         PatchOrchestrator.cancelActiveLoop("Cancelled by voice")
+                    },
+                    onSetPayloadPrompt = { draft ->
+                        setPayloadDraft(draft, fromVoice = true)
+                    },
+                    onGetPayloadPrompt = {
+                        getPayloadDraft()
+                    },
+                    onClickPayload = {
+                        firePayloadDraft(fromVoice = true)
                     }
                 ).also { liveVoice = it }
                 voice.start()

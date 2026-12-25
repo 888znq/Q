@@ -147,6 +147,7 @@ class QMiniClaudePane(
         }
 
         btnBotToggle = TextView(activity).apply {
+            visibility = View.GONE
             text = ""
             contentDescription = "Switch to Multi-Repo Main Page"
             gravity = Gravity.CENTER
@@ -176,7 +177,6 @@ class QMiniClaudePane(
             addView(btnGo)
             addView(btnReload)
             addView(btnExtract)
-            addView(btnBotToggle)
         }
 
         rootView = LinearLayout(activity).apply {

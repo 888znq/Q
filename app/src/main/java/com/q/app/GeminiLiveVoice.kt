@@ -100,6 +100,7 @@ class GeminiLiveVoice(
 
     fun start() {
         if (!running.compareAndSet(false, true)) return
+        runCatching { com.q.app.fastvoice.FastVoiceService.pauseForLiveSession() }
         setupDone.set(false)
         playingNow.set(false)
         lastAudioRxMs.set(0L)
@@ -177,6 +178,9 @@ class GeminiLiveVoice(
         try { recorder?.release() } catch (_: Throwable) {}
         recorder = null
         recordThread?.interrupt()
+        if (wasRunning) {
+            runCatching { com.q.app.fastvoice.FastVoiceService.resumeFromLiveSession() }
+        }
         recordThread = null
 
         visionThread?.interrupt()
@@ -547,24 +551,27 @@ class GeminiLiveVoice(
                                         onVoicePatch(instruction)
                                     }
                                     val aiName = PatchOrchestrator.activeAiLabel()
+                                    val targetRepo = PatchOrchestrator.getActiveRepo()
                                     responses.put(JSONObject()
                                         .put("id", id).put("name", name)
                                         .put("response", JSONObject()
                                             .put("status", "sent_to_ai_pane")
+                                            .put("repo", targetRepo)
                                             .put("model", if (PatchOrchestrator.isUsingClaudePane()) aiName else GeminiApiClient.MODEL_PRO)
                                             .put("instruction", instruction)
-                                            .put("instruction_to_voice", "Tell Chandan in 3-5 Hindi words that you sent the patch to $aiName. Do NOT say it is done until [STAGE: PATCH_VERIFIED_LIVE] arrives.")
+                                            .put("instruction_to_voice", "Tell Chandan in 3-5 Hindi words that you sent the $targetRepo patch to $aiName. Do NOT say it is done until [STAGE: PATCH_VERIFIED_LIVE] arrives.")
                                         )
                                     )
                                 }
                             }
                             "read_repo_code" -> {
                                 val q = args.optString("query", "").trim()
+                                val targetRepo = PatchOrchestrator.getActiveRepo()
                                 val snippet = runCatching {
                                     if (q.matches(Regex("""^[^:\s]+:\d+-\d+$"""))) {
-                                        LocalRepoCache.localSliceSpecs("FFTBOT", listOf(q))
+                                        LocalRepoCache.localSliceSpecs(targetRepo, listOf(q))
                                     } else {
-                                        LocalRepoCache.localAutoSlice("FFTBOT", q)
+                                        LocalRepoCache.localAutoSlice(targetRepo, q)
                                     }
                                 }.getOrNull().orEmpty()
                                 responses.put(JSONObject()
@@ -607,8 +614,9 @@ class GeminiLiveVoice(
                                 responses.put(JSONObject().put("id", id).put("name", name).put("response", data))
                             }
                             "reload_bot" -> {
+                                val targetRepo = PatchOrchestrator.getActiveRepo()
                                 postUi {
-                                    onStatus("RELOADING FFTBOT", "Refreshing live bot view...", "cyan")
+                                    onStatus("RELOADING $targetRepo", "Refreshing live view...", "cyan")
                                     onReloadBot()
                                 }
                                 responses.put(JSONObject().put("id", id).put("name", name).put("response", JSONObject().put("status", "reloaded")))

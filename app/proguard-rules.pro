@@ -19,3 +19,10 @@
 -keep class moe.shizuku.** { *; }
 -keepclassmembers class rikka.shizuku.Shizuku { *; }
 -dontwarn moe.shizuku.**
+
+# Bare-Metal FOMO (Vosk / JNA / Media3)
+-keep class com.sun.jna.** { *; }
+-dontwarn com.sun.jna.**
+-keep class org.vosk.** { *; }
+-dontwarn org.vosk.**
+-keep class androidx.media3.** { *; }

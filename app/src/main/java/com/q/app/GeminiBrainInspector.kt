@@ -169,7 +169,7 @@ object GeminiBrainInspector {
             lastA11yDump = a11ySnap.neuralDump
         }
         val a11yOk = MyAccessibilityService.isRunning
-        val ramOk = LocalRepoCache.isHydrated("FFTBOT")
+        val ramOk = LocalRepoCache.isHydrated(PatchOrchestrator.getActiveRepo())
         val stateTag = if (micActive) "LIVE" else "IDLE"
         val hcLen = hotCacheSnapshot.length.takeIf { it > 0 } ?: HotCacheStore.buildContextSnapshot(ctx).length
         b.text = "$stateTag | HC:${hcLen}c | A11Y:${if (a11yOk) lastA11yNodes else 0} | VIS:${visionFramesSent}f | RAM:${if (ramOk) "OK" else ".."}"
@@ -206,7 +206,7 @@ object GeminiBrainInspector {
             append("WebView DOM   : ").append(lastWebDomJson.length).append(" chars (at ").append(lastWebDomAt).append(")\n")
             append("Live Vision   : ").append(visionFramesSent).append(" JPEG frames sent (last: ")
                 .append(lastFrameKb).append("KB ").append(lastFrameRes).append(" @ ").append(lastFrameAt).append(")\n")
-            append("RAM Repo 24f  : hydrated=").append(LocalRepoCache.isHydrated("FFTBOT")).append("\n")
+            append("RAM Repo      : ").append(PatchOrchestrator.getActiveRepo()).append(" hydrated=").append(LocalRepoCache.isHydrated(PatchOrchestrator.getActiveRepo())).append("\n")
             append("DOM Boxes HUD : ").append(if (domBoxesVisible) "ON" else "OFF").append("\n\n")
             append("=== LIVE EVENT / TOOL / TRANSCRIPT FEED ===\n")
             append(events.ifBlank { "(No voice events yet - tap MIC OFF to start Gemini 4 Live)" })

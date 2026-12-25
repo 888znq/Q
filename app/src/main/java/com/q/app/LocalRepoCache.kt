@@ -46,16 +46,29 @@ object LocalRepoCache {
     }
 
     private fun fetchAndCacheInit(repo: String): String {
-        val u = DevHubClient.DEV_HUB_URL
-        val pack = DevHubClient.fetchPromptInit(repo)
-            .replace("YOUR_DEV_HUB_EXEC_URL", u)
-            .replace(Regex("https://script\\.google\\.com/macros/s/[^\\s\"']+/dev"), u)
-        if (pack.isNotBlank()) {
-            cachedInitRepo = repo
-            cachedInitPack = pack
-            cachedInitAtMs = System.currentTimeMillis()
+        if (repo.equals("FFTBOT", ignoreCase = true)) {
+            val u = DevHubClient.DEV_HUB_URL
+            val pack = runCatching {
+                DevHubClient.fetchPromptInit(repo)
+                    .replace("YOUR_DEV_HUB_EXEC_URL", u)
+                    .replace(Regex("https://script\\.google\\.com/macros/s/[^\\s\"']+/dev"), u)
+            }.getOrDefault("")
+            if (pack.isNotBlank()) {
+                cachedInitRepo = repo
+                cachedInitPack = pack
+                cachedInitAtMs = System.currentTimeMillis()
+                return pack
+            }
         }
-        return pack
+        return ""
+    }
+
+    fun getFileMapSummary(repo: String, maxFiles: Int = 70): String {
+        if (!cachedRepo.equals(repo, ignoreCase = true) || files.isEmpty()) return ""
+        return files.entries
+            .sortedBy { it.key }
+            .take(maxFiles)
+            .joinToString("\n") { (p, ls) -> "- $p (${ls.size}L)" }
     }
 
     private fun hydrateRepoFiles(repo: String, initPack: String, onLog: (String) -> Unit) {
@@ -66,32 +79,54 @@ object LocalRepoCache {
                 cachedRepo = repo
             }
 
-            val mapText = initPack.ifBlank {
-                try { DevHubClient.fetchMap(repo) } catch (_: Throwable) { "" }
-            }
-            val paths = extractPathsFromMap(mapText).ifEmpty {
-                if (repo.equals("FFTBOT", ignoreCase = true)) {
-                    listOf("public/index.html", "autotrade.js", "src/http-routes.js", "settings.js", "engine.js", "server.js")
-                } else emptyList()
+            val isFftbot = repo.equals("FFTBOT", ignoreCase = true)
+            val paths = if (isFftbot) {
+                val mapText = initPack.ifBlank {
+                    try { DevHubClient.fetchMap(repo) } catch (_: Throwable) { "" }
+                }
+                extractPathsFromMap(mapText).ifEmpty {
+                    GitHubRepoEngine.fetchRepoTreePaths(repo = repo).ifEmpty {
+                        listOf("public/index.html", "autotrade.js", "src/http-routes.js", "settings.js", "engine.js", "server.js")
+                    }
+                }
+            } else {
+                GitHubRepoEngine.fetchRepoTreePaths(repo = repo)
             }
             if (paths.isEmpty()) return
 
-            val probePath = paths.firstOrNull { it.endsWith(".js") || it.endsWith(".kt") || it.endsWith(".json") } ?: paths.first()
-            val ghPublic = fetchFromRawGithub(repo, probePath) != null
+            val branch = if (isFftbot) "main" else GitHubRepoEngine.fetchDefaultBranch(repo = repo)
+            val probePath = paths.firstOrNull { it.endsWith(".html") || it.endsWith(".js") || it.endsWith(".kt") || it.endsWith(".json") } ?: paths.first()
+            val ghPublic = isFftbot && fetchFromRawGithub(repo, probePath) != null
 
-            val targets = if (ghPublic) {
-                paths.filterNot { it == "package-lock.json" || it.endsWith(".png") || it.endsWith(".ico") }
+            val targets = if (isFftbot) {
+                if (ghPublic) {
+                    paths.filterNot { it == "package-lock.json" || it.endsWith(".png") || it.endsWith(".ico") }
+                } else {
+                    paths.filter {
+                        it == "public/index.html" || it == "autotrade.js" || it == "src/http-routes.js" ||
+                            it == "settings.js" || it == "engine.js" || it == "server.js" || it.endsWith(".kt")
+                    }.take(10)
+                }
             } else {
-                paths.filter {
-                    it == "public/index.html" || it == "autotrade.js" || it == "src/http-routes.js" ||
-                        it == "settings.js" || it == "engine.js" || it == "server.js" || it.endsWith(".kt")
-                }.take(10)
+                paths.sortedBy { p ->
+                    when {
+                        p == "index.html" || p == "public/index.html" -> 0
+                        p.endsWith("MainActivity.kt") || p == "server.js" || p == "app.py" -> 1
+                        p.endsWith(".html") || p.endsWith(".kt") || p.endsWith(".js") || p.endsWith(".ts") -> 2
+                        p.endsWith(".css") || p.endsWith(".xml") || p.endsWith(".json") || p.endsWith(".gradle.kts") -> 3
+                        else -> 5
+                    }
+                }.take(45)
             }
 
             val futs = targets.map { p ->
                 bgPool.submit {
                     try {
-                        val content = fetchSingleFile(repo, p, ghPublic)
+                        val content = if (isFftbot) {
+                            fetchSingleFile(repo, p, ghPublic)
+                        } else {
+                            GitHubRepoEngine.fetchFileContent(repo = repo, path = p, branchOverride = branch)
+                        }
                         if (content != null) {
                             files[p] = content.replace("\r\n", "\n").replace("\r", "\n").split("\n")
                         }
@@ -99,9 +134,15 @@ object LocalRepoCache {
                 }
             }
             for (f in futs) {
-                try { f.get(15, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Throwable) {}
+                try { f.get(20, java.util.concurrent.TimeUnit.SECONDS) } catch (_: Throwable) {}
             }
-            onLog("RAM repo mirror ready: ${files.size}/${targets.size} files ($repo, ghRaw=$ghPublic)")
+            if (!isFftbot && files.isNotEmpty()) {
+                val mapBody = getFileMapSummary(repo, 90)
+                cachedInitRepo = repo
+                cachedInitPack = "SESSION INIT - Repo: ${GitHubRepoEngine.fullRepoName(repo)} ($branch)\nFILES:\n$mapBody"
+                cachedInitAtMs = System.currentTimeMillis()
+            }
+            onLog("RAM repo mirror ready: ${files.size}/${targets.size} files ($repo)")
         } finally {
             hydrating.set(false)
         }
@@ -181,13 +222,25 @@ object LocalRepoCache {
     }
 
     fun localSliceSpecs(repo: String, specs: List<String>): String? {
-        if (!cachedRepo.equals(repo, ignoreCase = true) || files.isEmpty()) return null
+        if (!cachedRepo.equals(repo, ignoreCase = true)) {
+            if (repo.equals("FFTBOT", ignoreCase = true)) return null
+            files.clear()
+            cachedRepo = repo
+        }
         val specRe = Regex("""^(.+):(\d+)-(\d+)$""")
         val sb = StringBuilder()
         for (sp in specs) {
             val m = specRe.matchEntire(sp.trim()) ?: return null
             val path = m.groupValues[1].trim().removePrefix("/")
-            val lines = files[path] ?: return null
+            var lines = files[path]
+            if (lines == null && !repo.equals("FFTBOT", ignoreCase = true)) {
+                val fetched = GitHubRepoEngine.fetchFileContent(repo = repo, path = path)
+                if (fetched != null) {
+                    lines = fetched.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+                    files[path] = lines
+                }
+            }
+            if (lines == null) return null
             val total = lines.size
             if (total == 0) continue
             val lo = (m.groupValues[2].toIntOrNull() ?: 1).coerceIn(1, total)
@@ -235,9 +288,10 @@ object LocalRepoCache {
         val orderedPaths = files.keys.sortedBy { p ->
             when {
                 p == "public/index.html" -> 0
-                p == "autotrade.js" -> 1
-                p.startsWith("src/") -> 2
-                p == "settings.js" || p == "engine.js" || p == "server.js" -> 3
+                p == "index.html" && !skipRootIndex -> 0
+                p.endsWith("MainActivity.kt") || p == "autotrade.js" -> 1
+                p.startsWith("src/") || p.endsWith(".kt") -> 2
+                p == "settings.js" || p == "engine.js" || p == "server.js" || p == "app.py" -> 3
                 p == "index.html" -> 9
                 else -> 5
             }
@@ -287,6 +341,11 @@ object LocalRepoCache {
                     }
                 }
             }
+        }
+        if (rawSpecs.isEmpty() && orderedPaths.isNotEmpty()) {
+            val lead = orderedPaths.first()
+            val total = files[lead]?.size ?: 1
+            rawSpecs.add("$lead:1-${minOf(140, total)}")
         }
         if (rawSpecs.isEmpty()) return null
         val merged = mergeSpecs(rawSpecs, maxCount = 5)

@@ -63,9 +63,42 @@ class MainActivity : Activity() {
         private const val MIN_ZOOM_PCT = 40
         private const val MAX_ZOOM_PCT = 200
         private const val REQ_RECORD_AUDIO = 401
+
+        @Volatile var isIdeModeActive: Boolean = false
+            private set
+
+        private val REPO_PALETTE = intArrayOf(
+            Color.parseColor("#FF6B6B"),
+            Color.parseColor("#FF9F43"),
+            Color.parseColor("#FECA57"),
+            Color.parseColor("#1DD1A1"),
+            Color.parseColor("#48DBFB"),
+            Color.parseColor("#54A0FF"),
+            Color.parseColor("#A29BFE"),
+            Color.parseColor("#F78FB3")
+        )
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private var isIdeMode = false
+    private var topWebLoaded = false
+    private var cachedRepoList: List<GitHubRepoEngine.RepoEntry> = emptyList()
+
+    private lateinit var stageBox: FrameLayout
+    private lateinit var normalStage: LinearLayout
+    private lateinit var normalStatusBadge: TextView
+    private lateinit var normalHeardText: TextView
+    private lateinit var normalResultText: TextView
+    private lateinit var normalMicToggleBtn: TextView
+
+    private lateinit var globalBar: LinearLayout
+    private lateinit var btnModeToggle: TextView
+    private lateinit var normalBarGroup: LinearLayout
+    private lateinit var normalBarTicker: TextView
+    private lateinit var ideBarGroup: LinearLayout
+    private lateinit var repoTabsRow: LinearLayout
+    private lateinit var globalAiBtn: TextView
+    private lateinit var globalMicBtn: TextView
     private var dp = 1f
     private var topZoomPct = 100
 
@@ -111,13 +144,33 @@ class MainActivity : Activity() {
         }
 
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#000000"))
+            setBackgroundColor(Color.parseColor("#000432"))
             fitsSystemWindows = true
         }
 
-        // 1. Single Full-Screen FFTBOT WebView
+        val shellCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        root.addView(shellCol)
+
+        stageBox = FrameLayout(this).apply {
+            setBackgroundColor(Color.parseColor("#000000"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        shellCol.addView(stageBox)
+
+        // 1. Repo Preview WebView (visible in IDE mode)
         topWebView = WebView(this).apply {
             setBackgroundColor(Color.parseColor("#000000"))
+            visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT
@@ -125,19 +178,26 @@ class MainActivity : Activity() {
             configureWebView(this)
             attachReflowPinchZoom(this)
         }
-        root.addView(topWebView)
+        stageBox.addView(topWebView)
 
-        // 1B. Hidden Q Mini Claude Sonnet Pane (INVISIBLE by default so Sonnet stays alive in background)
+        // 1A. Bare-Metal NORMAL Mode Stage (default on app open, zero startup prompt)
+        normalStage = buildNormalModeStage()
+        stageBox.addView(normalStage)
+
+        // 1B. Hidden Universal AI Pane (toggled inside stageBox so Global Bar stays accessible)
         claudePane = QMiniClaudePane(
             activity = this,
             dp = dp,
-            onVisibilityChanged = { visible -> syncPaneToggleBtn(visible) },
+            onVisibilityChanged = { visible ->
+                syncPaneToggleBtn(visible)
+                syncGlobalBarState()
+            },
             onToggleMic = { toggleGeminiVoice() },
             onOpenMenu = { showQuickMenuDialog() }
         )
-        root.addView(claudePane.rootView)
+        stageBox.addView(claudePane.rootView)
 
-        // 2. Hidden compatibility strip for PatchOrchestrator (visualized by 4-Edge Perimeter instead)
+        // 2. Hidden compatibility strip for PatchOrchestrator
         val loopStrip = FrameLayout(this).apply {
             visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(FrameLayout.LayoutParams.MATCH_PARENT, 1)
@@ -146,25 +206,26 @@ class MainActivity : Activity() {
             layoutParams = FrameLayout.LayoutParams(0, 1)
         }
         loopStrip.addView(loopFill)
-        root.addView(loopStrip)
+        stageBox.addView(loopStrip)
 
         // 3. Auto-hiding Top Status Pill
         topStatusPill = TextView(this).apply {
-            text = "LOADING FFTBOT..."
+            text = "NORMAL MODE ARMED"
             textSize = 10f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
-            setTextColor(Color.parseColor("#00F5D4"))
-            background = roundedBg("#DD050814", "#00F5D4", 99f)
+            setTextColor(Color.parseColor("#00FF85"))
+            background = roundedBg("#DD050814", "#00FF85", 99f)
             setPadding(px(12), px(4), px(12), px(4))
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
+            visibility = View.GONE
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP or Gravity.CENTER_HORIZONTAL
             ).apply {
-                topMargin = px(34)
+                topMargin = px(12)
                 marginStart = px(10)
                 marginEnd = px(10)
             }
@@ -174,10 +235,10 @@ class MainActivity : Activity() {
                 true
             }
         }
-        root.addView(topStatusPill)
+        stageBox.addView(topStatusPill)
 
-        // 4. Live Gemini Brain Data-Point HUD Pill (top-left)
-        GeminiBrainInspector.attachHud(this, root, dp) { onDone ->
+        // 4. Live Gemini Brain Data-Point HUD Pill (top-left of stage)
+        GeminiBrainInspector.attachHud(this, stageBox, dp) { onDone ->
             Thread {
                 val web = captureWebViewDomBlocking()
                 if (web.isNotBlank()) GeminiBrainInspector.onWebDomCaptured(web)
@@ -187,7 +248,9 @@ class MainActivity : Activity() {
             }.start()
         }
 
-                // 5. Controls live inside each pane's own bottom bar (FFTBOT #tradePill + AI pane URL bar)
+        // 5. Native Global Control Bar (docked permanently at bottom: [NORMAL | IDE] + Repo Tabs + Eye + AI + MIC + Menu)
+        globalBar = buildGlobalControlBar()
+        shellCol.addView(globalBar)
 
         // 6. Non-Blocking Top Flash Pill
         flashLayer = FrameLayout(this).apply {
@@ -225,9 +288,9 @@ class MainActivity : Activity() {
         flashBox.addView(flashTitle)
         flashBox.addView(flashSub)
         flashLayer.addView(flashBox)
-        root.addView(flashLayer)
+        stageBox.addView(flashLayer)
 
-        // 7. 4-Edge Third Eye Segmented Perimeter + Shadow Workflow Strip + Stop-Point Error Pill
+        // 7. 4-Edge Third Eye Segmented Perimeter wrapping the whole screen
         ThirdEyeLoopController.attach(this, root, dp)
 
         PatchOrchestrator.attach(
@@ -243,12 +306,36 @@ class MainActivity : Activity() {
                 syncPerimeterFromFlash(t, s, c)
             }
         )
+        PatchOrchestrator.onActiveRepoChanged = {
+            renderRepoTabs()
+            syncGlobalBarState()
+        }
         HawkeyeEngine.attachActivity(this) { _, _ -> }
         claudePane.start()
         PatchOrchestrator.attachClaudePane { claudePane.currentWebView() }
 
         setContentView(root)
+
+        // Listen to live offline FastVoice updates for Normal mode UI
+        com.q.app.fastvoice.FastVoiceService.onUiUpdate = {
+            mainHandler.post { updateNormalVoiceUi() }
+        }
+
+        // Warm cached repo list & refresh from GitHub in background
+        cachedRepoList = GitHubRepoEngine.getCachedRepos(this)
+        renderRepoTabs()
+        refreshGitHubRepoTabsAsync(silent = true)
+
+        // Default startup mode = NORMAL (QFomo bare-metal armed, zero startup prompt, zero mic conflict)
+        setAppMode(ide = false, silent = true)
         syncMicBtn()
+        Thread({
+            runCatching { com.q.app.fastvoice.CommandRegistry.init(applicationContext) }
+            if (!isIdeModeActive) {
+                runCatching { com.q.app.fastvoice.FastVoiceService.startSafely(applicationContext) }
+            }
+            mainHandler.post { updateNormalVoiceUi() }
+        }, "QFomoWarm").start()
 
         val rx = object : BroadcastReceiver() {
             override fun onReceive(ctx: Context?, intent: Intent?) {
@@ -266,6 +353,24 @@ class MainActivity : Activity() {
                             val st = intent?.getIntExtra("stage", 2) ?: 2
                             ThirdEyeLoopController.runPreview(st)
                         }
+                        "mode_ide" -> setAppMode(ide = true)
+                        "mode_norm" -> setAppMode(ide = false)
+                        "switch_repo" -> {
+                            val r = intent?.getStringExtra("repo").orEmpty().trim()
+                            if (r.isNotEmpty()) {
+                                if (!isIdeMode) setAppMode(ide = true, silent = true)
+                                topWebLoaded = true
+                                PatchOrchestrator.switchActiveRepo(r)
+                                renderRepoTabs()
+                            }
+                        }
+                        "dump_state" -> {
+                            val names = cachedRepoList.joinToString(",") { it.name }
+                            android.util.Log.i(
+                                "Q_STATE",
+                                "ide=$isIdeMode|activeRepo=${PatchOrchestrator.getActiveRepo()}|fv=${com.q.app.fastvoice.FastVoiceService.isRunning}|aiVis=${if (::claudePane.isInitialized) claudePane.isVisible() else false}|repoCount=${cachedRepoList.size}|repos=$names"
+                            )
+                        }
                     }
                 }
             }
@@ -278,12 +383,529 @@ class MainActivity : Activity() {
             registerReceiver(rx, filter)
         }
 
-        showTopStatus("LOADING ${shortHost(savedTopUrl)}...", isError = false, autoHideMs = 0L)
-        hardLoadTopUrl(savedTopUrl)
+        // Defer loading IDE WebView until IDE mode is selected so NORMAL mode launches bare-metal
+        if (isIdeMode) {
+            topWebLoaded = true
+            showTopStatus("LOADING ${shortHost(savedTopUrl)}...", isError = false, autoHideMs = 0L)
+            hardLoadTopUrl(savedTopUrl)
+        }
+    }
+
+    private fun buildNormalModeStage(): LinearLayout {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setBackgroundColor(Color.parseColor("#000432"))
+            setPadding(px(20), px(28), px(20), px(20))
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+
+        val title = TextView(this).apply {
+            text = "Q · NORMAL MODE"
+            textSize = 20f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#00FF85"))
+            gravity = Gravity.CENTER
+        }
+        box.addView(title)
+
+        normalStatusBadge = TextView(this).apply {
+            text = "BARE-METAL OFFLINE VOICE ARMED"
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#000432"))
+            background = roundedBg("#00FF85", "#00FF85", 99f)
+            setPadding(px(12), px(4), px(12), px(4))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = px(10) }
+        }
+        box.addView(normalStatusBadge)
+
+        val feedCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = roundedBg("#0B1045", "#1E2A78", 12f)
+            setPadding(px(14), px(12), px(14), px(12))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = px(20) }
+        }
+        normalHeardText = TextView(this).apply {
+            text = "Heard: (listening...)"
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#EEF4FF"))
+        }
+        normalResultText = TextView(this).apply {
+            text = "Say any command (e.g. 'flash on', 'open camera', 'play <song>')"
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#93A6C8"))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = px(6) }
+        }
+        feedCard.addView(normalHeardText)
+        feedCard.addView(normalResultText)
+        box.addView(feedCard)
+
+        val btnRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = px(18) }
+        }
+
+        val btnDash = TextView(this).apply {
+            text = "⚡ FOMO DASHBOARD & TASKS"
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#000432"))
+            background = roundedBg("#00F5D4", "#00F5D4", 10f)
+            gravity = Gravity.CENTER
+            setPadding(px(14), px(11), px(14), px(11))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f).apply {
+                marginEnd = px(8)
+            }
+            setOnClickListener {
+                startActivity(Intent(this@MainActivity, FomoActivity::class.java))
+            }
+        }
+        btnRow.addView(btnDash)
+
+        normalMicToggleBtn = TextView(this).apply {
+            text = "🎙 VOICE: ON"
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#00FF85"))
+            background = roundedBg("#0B1045", "#00FF85", 10f)
+            gravity = Gravity.CENTER
+            setPadding(px(12), px(11), px(12), px(11))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener {
+                if (com.q.app.fastvoice.FastVoiceService.isRunning) {
+                    com.q.app.fastvoice.FastVoiceService.stop(this@MainActivity)
+                    flash("FASTVOICE OFF", "Offline mic paused", "amber")
+                } else {
+                    com.q.app.fastvoice.FastVoiceService.startSafely(this@MainActivity)
+                    flash("FASTVOICE ON", "Offline bare-metal armed", "green")
+                }
+                mainHandler.postDelayed({ updateNormalVoiceUi() }, 200L)
+            }
+        }
+        btnRow.addView(normalMicToggleBtn)
+        box.addView(btnRow)
+
+        val hint = TextView(this).apply {
+            text = "Tap IDE in the bottom Global Control Bar anytime to switch to multi-repo patching (auto-disables Normal mic)."
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#64748B"))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = px(18) }
+        }
+        box.addView(hint)
+        return box
+    }
+
+    private fun buildGlobalControlBar(): LinearLayout {
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(Color.parseColor("#000432"))
+            setPadding(0, px(2), px(2), px(2))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                px(42)
+            )
+        }
+
+        // NORMAL mode strip: live FastVoice status + FOMO jump button
+        normalBarGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        }
+        normalBarTicker = TextView(this).apply {
+            text = "\u26A1 Bare-Metal Voice Ready"
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#EEF4FF"))
+            isSingleLine = true
+            ellipsize = TextUtils.TruncateAt.END
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(px(8), 0, px(6), 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+            setOnClickListener { startActivity(Intent(this@MainActivity, FomoActivity::class.java)) }
+        }
+        val fomoJumpBtn = TextView(this).apply {
+            text = "FOMO"
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#000432"))
+            setBackgroundColor(Color.parseColor("#FFD166"))
+            gravity = Gravity.CENTER
+            setPadding(px(10), 0, px(10), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            ).apply { marginStart = px(2) }
+            setOnClickListener { startActivity(Intent(this@MainActivity, FomoActivity::class.java)) }
+        }
+        normalBarGroup.addView(normalBarTicker)
+        normalBarGroup.addView(fomoJumpBtn)
+        bar.addView(normalBarGroup)
+
+        // IDE mode strip: [Repos flush left] | [EYE] [AI/MAIN] [GLOBAL MIC]
+        ideBarGroup = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        }
+
+        val repoScroll = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
+        }
+        repoTabsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, 0)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        repoScroll.addView(repoTabsRow)
+        ideBarGroup.addView(repoScroll)
+
+        // Clear end-of-repos boundary marker before global controls
+        val repoEndDivider = View(this).apply {
+            contentDescription = "Repos End Divider"
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 2f * dp
+                setColor(Color.parseColor("#00F5D4"))
+            }
+            layoutParams = LinearLayout.LayoutParams(px(3), LinearLayout.LayoutParams.MATCH_PARENT).apply {
+                marginStart = px(3)
+                marginEnd = px(4)
+                topMargin = px(4)
+                bottomMargin = px(4)
+            }
+        }
+        ideBarGroup.addView(repoEndDivider)
+
+        val eyeBtn = TextView(this).apply {
+            text = "\uD83D\uDC41"
+            contentDescription = "Hide or Unhide Repos"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#000432"))
+            setBackgroundColor(Color.parseColor("#FFD166"))
+            setPadding(px(8), 0, px(8), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            )
+            setOnClickListener { showRepoVisibilityDialog() }
+            setOnLongClickListener {
+                PatchOrchestrator.showRepoPickerDialog(this@MainActivity)
+                true
+            }
+        }
+        ideBarGroup.addView(eyeBtn)
+
+        globalAiBtn = TextView(this).apply {
+            text = "AI"
+            contentDescription = "Toggle AI Pane and Multi-Repo Main Page"
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#000432"))
+            setBackgroundColor(Color.parseColor("#A29BFE"))
+            setPadding(px(9), 0, px(9), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            ).apply { marginStart = px(2) }
+            setOnClickListener {
+                if (::claudePane.isInitialized) claudePane.setPaneVisible(!claudePane.isVisible())
+            }
+            setOnLongClickListener {
+                showQuickMenuDialog()
+                true
+            }
+        }
+        ideBarGroup.addView(globalAiBtn)
+
+        globalMicBtn = TextView(this).apply {
+            text = "\uD83C\uDF99"
+            contentDescription = "Global Patch Assist Mic"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#000432"))
+            setBackgroundColor(Color.parseColor("#FFF4E6"))
+            setPadding(px(8), 0, px(8), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            ).apply { marginStart = px(2) }
+            setOnClickListener { toggleGeminiVoice() }
+            setOnLongClickListener {
+                showQuickMenuDialog()
+                true
+            }
+        }
+        ideBarGroup.addView(globalMicBtn)
+
+        bar.addView(ideBarGroup)
+
+        // Far-right single toggle: Normal <-> IDE (nothing after this)
+        btnModeToggle = TextView(this).apply {
+            text = "IDE"
+            contentDescription = "Toggle Normal and IDE Mode"
+            textSize = 10f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            setPadding(px(10), 0, px(10), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.MATCH_PARENT
+            ).apply { marginStart = px(2) }
+            setOnClickListener { setAppMode(ide = !isIdeMode) }
+        }
+        bar.addView(btnModeToggle)
+
+        return bar
+    }
+    private fun setAppMode(ide: Boolean, silent: Boolean = false) {
+        isIdeMode = ide
+        isIdeModeActive = ide
+
+        if (ide) {
+            // IDE mode: auto-disable Normal offline voice so Gemini Live mic never conflicts
+            runCatching { com.q.app.fastvoice.FastVoiceService.stop(this) }
+            normalStage.visibility = View.GONE
+            topWebView.visibility = View.VISIBLE
+            normalBarGroup.visibility = View.GONE
+            ideBarGroup.visibility = View.VISIBLE
+            if (!topWebLoaded) {
+                topWebLoaded = true
+                val url = PatchOrchestrator.getActivePreviewUrl()
+                showTopStatus("LOADING ${PatchOrchestrator.getActiveRepo()}...", isError = false, autoHideMs = 0L)
+                hardLoadTopUrl(url)
+            }
+            if (cachedRepoList.isEmpty()) refreshGitHubRepoTabsAsync(silent = true)
+            renderRepoTabs()
+            if (!silent) flash("IDE MODE", "Normal voice OFF · ${PatchOrchestrator.getActiveRepo()} armed", "cyan")
+        } else {
+            // NORMAL mode: stop Gemini Live mic & close AI pane, arm QFomo bare-metal voice
+            runCatching { liveVoice?.stop() }
+            if (::claudePane.isInitialized && claudePane.isVisible()) {
+                claudePane.setPaneVisible(false)
+            }
+            topWebView.visibility = View.GONE
+            topStatusPill.visibility = View.GONE
+            normalStage.visibility = View.VISIBLE
+            ideBarGroup.visibility = View.GONE
+            normalBarGroup.visibility = View.VISIBLE
+            runCatching { com.q.app.fastvoice.FastVoiceService.startSafely(applicationContext) }
+            mainHandler.postDelayed({ updateNormalVoiceUi() }, 250L)
+            if (!silent) flash("NORMAL MODE", "Bare-metal FOMO voice armed", "green")
+        }
+        syncGlobalBarState()
+    }
+
+    private fun syncGlobalBarState() {
+        if (!::btnModeToggle.isInitialized) return
+        if (isIdeMode) {
+            btnModeToggle.text = "NORM"
+            btnModeToggle.contentDescription = "Switch to Normal Mode"
+            btnModeToggle.setBackgroundColor(Color.parseColor("#00FF85"))
+            btnModeToggle.setTextColor(Color.parseColor("#000432"))
+        } else {
+            btnModeToggle.text = "IDE"
+            btnModeToggle.contentDescription = "Switch to IDE Mode"
+            btnModeToggle.setBackgroundColor(Color.parseColor("#00F5D4"))
+            btnModeToggle.setTextColor(Color.parseColor("#000432"))
+        }
+        if (::globalAiBtn.isInitialized) {
+            val aiOpen = ::claudePane.isInitialized && claudePane.isVisible()
+            globalAiBtn.text = if (aiOpen) "MAIN" else "AI"
+            globalAiBtn.contentDescription = if (aiOpen) "Switch to Multi-Repo Main Page" else "Open AI Pane"
+            globalAiBtn.setBackgroundColor(if (aiOpen) Color.parseColor("#FFFFFF") else Color.parseColor("#A29BFE"))
+            globalAiBtn.setTextColor(Color.parseColor("#000432"))
+        }
+        if (::globalMicBtn.isInitialized) {
+            if (micMode) {
+                globalMicBtn.setBackgroundColor(Color.parseColor("#FF2E5B"))
+                globalMicBtn.setTextColor(Color.parseColor("#FFFFFF"))
+            } else {
+                globalMicBtn.setBackgroundColor(Color.parseColor("#FFF4E6"))
+                globalMicBtn.setTextColor(Color.parseColor("#000432"))
+            }
+        }
+    }
+    private fun updateNormalVoiceUi() {
+        if (!::normalStatusBadge.isInitialized) return
+        val running = com.q.app.fastvoice.FastVoiceService.isRunning
+        val eng = com.q.app.fastvoice.FastVoiceService.engineLabel
+        val heard = com.q.app.fastvoice.FastVoiceService.lastHeard
+        val exec = com.q.app.fastvoice.FastVoiceService.lastExecution
+        val err = com.q.app.fastvoice.FastVoiceService.lastError
+
+        normalStatusBadge.text = if (running) "BARE-METAL ARMED ($eng)" else "OFFLINE VOICE STOPPED"
+        normalStatusBadge.background = roundedBg(
+            if (running) "#00FF85" else "#FFD166",
+            if (running) "#00FF85" else "#FFD166",
+            99f
+        )
+        normalHeardText.text = "Heard: $heard"
+        normalResultText.text = if (err.isNotBlank()) "Err: $err" else exec
+        normalMicToggleBtn.text = if (running) "🎙 VOICE: ON" else "🎙 VOICE: OFF"
+        normalMicToggleBtn.setTextColor(Color.parseColor(if (running) "#00FF85" else "#FFD166"))
+        normalMicToggleBtn.background = roundedBg("#0B1045", if (running) "#00FF85" else "#FFD166", 10f)
+        normalBarTicker.text = if (running) "⚡ $heard" else "⏸ Voice paused (tap FOMO)"
+    }
+
+    private fun refreshGitHubRepoTabsAsync(silent: Boolean = false) {
+        if (!silent) flash("SYNCING REPOS", "Fetching 888znq repositories...", "cyan")
+        Thread({
+            val list = runCatching { GitHubRepoEngine.listUserRepos(this) }
+                .getOrElse { GitHubRepoEngine.getCachedRepos(this) }
+            mainHandler.post {
+                if (list.isNotEmpty()) {
+                    cachedRepoList = list
+                    renderRepoTabs()
+                    if (!silent) flash("REPOS SYNCED", "${list.size} repositories loaded", "green")
+                }
+            }
+        }, "QRepoSync").start()
+    }
+
+    private fun renderRepoTabs() {
+        if (!::repoTabsRow.isInitialized) return
+        repoTabsRow.removeAllViews()
+        val activeKey = PatchOrchestrator.getActiveRepo()
+        val hidden = GitHubRepoEngine.getHiddenRepoKeys(this)
+
+        val entries = if (cachedRepoList.isNotEmpty()) {
+            cachedRepoList
+        } else {
+            listOf(
+                GitHubRepoEngine.RepoEntry("888znq/FFTBOT", "FFTBOT", "main", false, DevHubClient.FFTBOT_RENDER_URL, false),
+                GitHubRepoEngine.RepoEntry("888znq/Q", "Q", "main", false, "", false)
+            )
+        }
+
+        val visible = entries.filter { GitHubRepoEngine.shortRepoKey(it.fullName).lowercase() !in hidden }
+        if (visible.isEmpty()) {
+            val emptyLbl = TextView(this).apply {
+                text = "Tap 👁 to show repos"
+                textSize = 10f
+                typeface = Typeface.MONOSPACE
+                setTextColor(Color.parseColor("#FFD166"))
+                gravity = Gravity.CENTER
+                setPadding(px(8), 0, px(8), 0)
+                setOnClickListener { showRepoVisibilityDialog() }
+            }
+            repoTabsRow.addView(emptyLbl)
+            return
+        }
+
+        visible.forEachIndexed { idx, entry ->
+            val key = GitHubRepoEngine.shortRepoKey(entry.fullName)
+            val isCur = key.equals(activeKey, ignoreCase = true)
+            val baseColor = REPO_PALETTE[idx % REPO_PALETTE.size]
+            val tab = TextView(this).apply {
+                text = entry.name
+                textSize = 10f
+                typeface = Typeface.MONOSPACE
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.parseColor("#000432"))
+                gravity = Gravity.CENTER
+                isSingleLine = true
+                setPadding(px(9), 0, px(9), 0)
+                background = GradientDrawable().apply {
+                    setColor(baseColor)
+                    if (isCur) {
+                        setStroke(px(2), Color.WHITE)
+                    }
+                }
+                alpha = if (isCur) 1.0f else 0.72f
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.MATCH_PARENT
+                ).apply { marginEnd = px(2) }
+                setOnClickListener {
+                    if (!isIdeMode) setAppMode(ide = true, silent = true)
+                    if (::claudePane.isInitialized && claudePane.isVisible()) {
+                        claudePane.setPaneVisible(false)
+                    }
+                    topWebLoaded = true
+                    PatchOrchestrator.switchActiveRepo(key)
+                    renderRepoTabs()
+                }
+                setOnLongClickListener {
+                    PatchOrchestrator.showRepoPickerDialog(this@MainActivity)
+                    true
+                }
+            }
+            repoTabsRow.addView(tab)
+        }
+    }
+
+    private fun showRepoVisibilityDialog() {
+        val list = if (cachedRepoList.isNotEmpty()) cachedRepoList else GitHubRepoEngine.getCachedRepos(this)
+        if (list.isEmpty()) {
+            refreshGitHubRepoTabsAsync(silent = false)
+            PatchOrchestrator.showRepoPickerDialog(this)
+            return
+        }
+        val names = list.map { GitHubRepoEngine.shortRepoKey(it.fullName) }.toTypedArray()
+        val checked = BooleanArray(list.size) { i -> GitHubRepoEngine.isRepoVisible(this, names[i]) }
+        AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+            .setTitle("👁 Bottom Bar Repos (${list.size})")
+            .setMultiChoiceItems(names, checked) { _, which, isChecked ->
+                GitHubRepoEngine.setRepoVisible(this, names[which], isChecked)
+                renderRepoTabs()
+            }
+            .setPositiveButton("🔄 Sync All") { _, _ ->
+                GitHubRepoEngine.showAllRepos(this)
+                refreshGitHubRepoTabsAsync(silent = false)
+            }
+            .setNeutralButton("⚙ PAT / Custom") { _, _ ->
+                PatchOrchestrator.showRepoPickerDialog(this)
+            }
+            .setNegativeButton("Done", null)
+            .show()
     }
 
     private fun hardLoadTopUrl(rawUrl: String? = null) {
-        val src = (rawUrl ?: topWebView.url ?: DevHubClient.FFTBOT_RENDER_URL).ifBlank { DevHubClient.FFTBOT_RENDER_URL }
+        val fallback = PatchOrchestrator.getActivePreviewUrl().ifBlank { DevHubClient.FFTBOT_RENDER_URL }
+        val src = (rawUrl ?: topWebView.url ?: fallback).ifBlank { fallback }
         val clean = src.replace(Regex("([?&])_r=\\d+&?"), "$1").trimEnd('?', '&')
         val sep = if (clean.contains("?")) "&" else "?"
         topWebView.clearCache(true)
@@ -463,6 +1085,7 @@ class MainActivity : Activity() {
     }
 
     private fun toggleGeminiVoice() {
+        if (!isIdeMode) setAppMode(ide = true, silent = true)
         val existing = liveVoice
         if (existing != null && existing.isActive()) {
             existing.stop()
@@ -523,7 +1146,7 @@ class MainActivity : Activity() {
                         mainHandler.post {
                             if (::claudePane.isInitialized) claudePane.setPaneVisible(wantAi)
                         }
-                        if (wantAi) "switched_to_ai_pane" else "switched_to_fftbot"
+                        if (wantAi) "switched_to_ai_pane" else "switched_to_repo_main"
                     },
                     onCancelPatch = {
                         PatchOrchestrator.cancelActiveLoop("Cancelled by voice")
@@ -538,10 +1161,7 @@ class MainActivity : Activity() {
         if (::claudePane.isInitialized) {
             claudePane.setMicActive(micMode)
         }
-        if (::topWebView.isInitialized) {
-            val activeStr = if (micMode) "true" else "false"
-            topWebView.evaluateJavascript("try{if(window.__qSyncDockMic)window.__qSyncDockMic($activeStr);}catch(e){}", null)
-        }
+        syncGlobalBarState()
     }
 
     private fun syncPaneToggleBtn(claudeVisible: Boolean) {
@@ -569,12 +1189,22 @@ class MainActivity : Activity() {
         fun openMenu() {
             mainHandler.post { showQuickMenuDialog() }
         }
+
+        @JavascriptInterface
+        fun pickRepo() {
+            mainHandler.post { PatchOrchestrator.showRepoPickerDialog(this@MainActivity) }
+        }
     }
     private fun showQuickMenuDialog() {
+        val repoName = PatchOrchestrator.getActiveRepo()
         val aiName = PatchOrchestrator.activeAiLabel()
         val modeLabel = if (PatchOrchestrator.isUsingClaudePane()) "AI Pane ($aiName)" else "Direct Gemini API"
+        val fvRunning = com.q.app.fastvoice.FastVoiceService.isRunning
         val items = arrayOf(
-            if (::claudePane.isInitialized && claudePane.isVisible()) "Switch to FFTBOT Pane" else "Open AI Pane ($aiName)",
+            "Switch Target Repo (now: $repoName)",
+            "Bare-Metal FOMO Dashboard & 2-Step Tasks",
+            "Offline FastVoice: ${if (fvRunning) "ON (tap to stop)" else "OFF (tap to start)"}",
+            if (::claudePane.isInitialized && claudePane.isVisible()) "Switch to $repoName Pane" else "Open AI Pane ($aiName)",
             "Patch Engine: $modeLabel (tap to switch)",
             "Gemini Brain Data Inspector",
             "Toggle Shadow Workflow Strip",
@@ -582,31 +1212,42 @@ class MainActivity : Activity() {
             "Preview Perimeter: Red Error Stop-Button",
             "Reset Perimeter Loop",
             "Toggle Visual DOM Boxes Overlay",
-            "Text Prompt (uses active patch engine)",
-            "Hard Reload FFTBOT",
+            "Text Prompt ($repoName)",
+            "Hard Reload $repoName",
             "Patch Diagnostics & Rollback",
-            "Edit Bot URL",
+            "Edit Preview URL ($repoName)",
             "Extract / Save AI Chat ($aiName)"
         )
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Q v6.0 + Universal AI Pane")
+            .setTitle("Q Universal + Bare-Metal | $repoName")
             .setItems(items) { _, which ->
                 when (which) {
-                    0 -> if (::claudePane.isInitialized) claudePane.setPaneVisible(!claudePane.isVisible())
-                    1 -> {
+                    0 -> PatchOrchestrator.showRepoPickerDialog(this)
+                    1 -> startActivity(android.content.Intent(this, FomoActivity::class.java))
+                    2 -> {
+                        if (com.q.app.fastvoice.FastVoiceService.isRunning) {
+                            com.q.app.fastvoice.FastVoiceService.stop(this)
+                            flash("FASTVOICE OFF", "Offline bare-metal voice stopped", "amber")
+                        } else {
+                            com.q.app.fastvoice.FastVoiceService.startSafely(this)
+                            flash("FASTVOICE ON", "Offline 2-step reflex armed", "green")
+                        }
+                    }
+                    3 -> if (::claudePane.isInitialized) claudePane.setPaneVisible(!claudePane.isVisible())
+                    4 -> {
                         val next = !PatchOrchestrator.isUsingClaudePane()
                         PatchOrchestrator.setUseClaudePane(next)
                         flash("PATCH ENGINE", if (next) "AI Pane (${PatchOrchestrator.activeAiLabel()})" else "Direct Gemini API", "purple")
                     }
-                    2 -> GeminiBrainInspector.showInspectorDialog(this)
-                    3 -> {
+                    5 -> GeminiBrainInspector.showInspectorDialog(this)
+                    6 -> {
                         val on = ThirdEyeLoopController.toggleShadowStrip()
                         flash("SHADOW WORKFLOW", if (on) "Visible in background" else "Hidden", "cyan")
                     }
-                    4 -> ThirdEyeLoopController.runPreview(-1)
-                    5 -> ThirdEyeLoopController.runPreview(2)
-                    6 -> ThirdEyeLoopController.resetToIdle()
-                    7 -> {
+                    7 -> ThirdEyeLoopController.runPreview(-1)
+                    8 -> ThirdEyeLoopController.runPreview(2)
+                    9 -> ThirdEyeLoopController.resetToIdle()
+                    10 -> {
                         if (GeminiBrainInspector.domBoxesVisible) {
                             HawkeyeOverlay.hideDomBoxes()
                             GeminiBrainInspector.domBoxesVisible = false
@@ -616,15 +1257,15 @@ class MainActivity : Activity() {
                             GeminiBrainInspector.domBoxesVisible = true
                         }
                     }
-                    8 -> showDirectPromptDialog()
-                    9 -> {
-                        topHadError = false
-                        showTopStatus("RELOADING FFTBOT...", isError = false, autoHideMs = 0L)
-                        hardLoadTopUrl()
-                    }
-                    10 -> PatchOrchestrator.showDiagnostics()
-                    11 -> showTopUrlDialog()
+                    11 -> showDirectPromptDialog()
                     12 -> {
+                        topHadError = false
+                        showTopStatus("RELOADING $repoName...", isError = false, autoHideMs = 0L)
+                        hardLoadTopUrl(PatchOrchestrator.getActivePreviewUrl())
+                    }
+                    13 -> PatchOrchestrator.showDiagnostics()
+                    14 -> showTopUrlDialog()
+                    15 -> {
                         val wv = if (::claudePane.isInitialized) claudePane.currentWebView() else null
                         if (wv != null) ChatExtractor.extract(this, wv)
                         else flash("NO AI PANE", "Open AI pane first", "amber")
@@ -636,14 +1277,15 @@ class MainActivity : Activity() {
     }
 
     private fun showDirectPromptDialog() {
+        val repoName = PatchOrchestrator.getActiveRepo()
         val input = EditText(this).apply {
-            hint = "Ask winrate / PnL or describe FFTBOT patch..."
+            hint = "Describe patch for $repoName..."
             setTextColor(Color.parseColor("#F8FAFC"))
             setHintTextColor(Color.parseColor("#64748B"))
             setPadding(px(14), px(12), px(14), px(12))
         }
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Direct Gemini 4 API")
+            .setTitle("Prompt ($repoName)")
             .setView(input)
             .setPositiveButton("Run") { _, _ ->
                 val txt = input.text.toString().trim()
@@ -654,20 +1296,22 @@ class MainActivity : Activity() {
     }
 
     private fun showTopUrlDialog() {
-        val cur = topWebView.url ?: DEFAULT_TOP_URL
+        val repoName = PatchOrchestrator.getActiveRepo()
+        val cur = topWebView.url ?: PatchOrchestrator.getActivePreviewUrl()
         val input = EditText(this).apply {
             setText(cur)
-            hint = DEFAULT_TOP_URL
+            hint = PatchOrchestrator.getActivePreviewUrl()
             isSingleLine = true
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
         }
         AlertDialog.Builder(this, android.R.style.Theme_DeviceDefault_Dialog_Alert)
-            .setTitle("Bot URL")
+            .setTitle("Preview URL ($repoName)")
             .setView(input)
             .setPositiveButton("Load") { _, _ ->
                 val raw = input.text.toString().trim()
                 if (raw.isNotEmpty()) {
                     val target = if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) raw else "https://$raw"
+                    GitHubRepoEngine.saveCustomPreviewUrl(this, repoName, target)
                     getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putString(KEY_TOP_URL, target).apply()
                     topHadError = false
                     showTopStatus("LOADING ${shortHost(target)}...", isError = false, autoHideMs = 0L)
@@ -738,214 +1382,8 @@ class MainActivity : Activity() {
     }
 
     private fun injectBotBarDockButtons(wv: WebView) {
-        val micInit = if (micMode) "true" else "false"
-        val js = """
-            (function(){
-              try {
-                var oldPad = document.getElementById('q-dock-pad');
-                if (oldPad && oldPad.parentNode) oldPad.parentNode.removeChild(oldPad);
-
-                var st = document.getElementById('q-dock-btns-css');
-                if (!st) {
-                  st = document.createElement('style');
-                  st.id = 'q-dock-btns-css';
-                }
-                st.textContent =
-                  'html body #tradePill, html body.trimUI #tradePill {' +
-                    'padding-right:0!important;' +
-                    'overflow-x:auto!important;' +
-                    'overflow-y:hidden!important;' +
-                  '}' +
-                  'html body #qDockWrap, html body.trimUI #qDockWrap,' +
-                  'html body #tradePill > #qDockWrap, html body.trimUI #tradePill > #qDockWrap {' +
-                    'position:sticky!important;right:0!important;top:0!important;bottom:0!important;' +
-                    'z-index:99!important;' +
-                    'flex:0 0 64px!important;width:64px!important;min-width:64px!important;max-width:64px!important;' +
-                    'height:100%!important;align-self:stretch!important;' +
-                    'margin:0 0 0 auto!important;padding:0!important;border:none!important;' +
-                    'border-left:1px solid var(--edge, rgba(255,255,255,.16))!important;' +
-                    'display:inline-flex!important;flex-direction:row!important;flex-wrap:nowrap!important;' +
-                    'align-items:stretch!important;justify-content:flex-end!important;' +
-                    'box-sizing:border-box!important;' +
-                    'background:var(--surf, #000432)!important;' +
-                    'box-shadow:-6px 0 10px rgba(0,0,0,.45)!important;' +
-                    'flex-shrink:0!important;' +
-                  '}' +
-                  'html body #qDockWrap > button[data-q-dock="1"],' +
-                  'html body.trimUI #qDockWrap > button[data-q-dock="1"] {' +
-                    'position:relative!important;flex:0 0 32px!important;width:32px!important;min-width:32px!important;max-width:32px!important;' +
-                    'height:100%!important;margin:0!important;padding:0!important;border:none!important;border-radius:0!important;' +
-                    'background:var(--surf, #000432)!important;color:#E2E8F0!important;' +
-                    'display:inline-flex!important;align-items:center!important;justify-content:center!important;' +
-                    'box-sizing:border-box!important;box-shadow:none!important;' +
-                    'cursor:pointer!important;outline:none!important;line-height:0!important;font-size:0!important;' +
-                    'appearance:none!important;-webkit-appearance:none!important;flex-shrink:0!important;' +
-                  '}' +
-                  'html body #qDockWrap > button[data-q-dock="1"]::before,' +
-                  'html body #qDockWrap > button[data-q-dock="1"]::after {' +
-                    'display:none!important;content:none!important;' +
-                  '}' +
-                  'html body #qDockWrap > button#qDockMicBtn {' +
-                    'border-left:1px solid var(--edge, rgba(255,255,255,.14))!important;' +
-                  '}' +
-                  'html body #qDockWrap > button[data-q-dock="1"] svg {' +
-                    'width:15px!important;height:15px!important;display:block!important;' +
-                    'pointer-events:none!important;flex:0 0 auto!important;' +
-                  '}' +
-                  'html body #qDockWrap > button#qDockMicBtn.q-mic-on,' +
-                  'html body.trimUI #qDockWrap > button#qDockMicBtn.q-mic-on {' +
-                    'background:#2B0C17!important;color:#FF2E5B!important;' +
-                    'box-shadow:inset 0 0 0 1.2px #FF2E5B!important;' +
-                  '}';
-                var cssTarget = document.body || document.head || document.documentElement;
-                if (cssTarget && st.parentNode !== cssTarget) cssTarget.appendChild(st);
-
-                var AI_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
-                  '<path d="M9.5 3.5v3.5M14.5 3.5v3.5M9.5 17v3.5M14.5 17v3.5M3.5 9.5h3.5M3.5 14.5h3.5M17 9.5h3.5M17 14.5h3.5" stroke="#94A3B8" stroke-width="1.7" stroke-linecap="round"/>' +
-                  '<rect x="7" y="7" width="10" height="10" rx="2" fill="none" stroke="currentColor" stroke-width="1.8"/>' +
-                  '<rect x="10" y="10" width="4" height="4" rx="0.8" fill="#00F5D4"/>' +
-                  '</svg>';
-
-                var MIC_SVG = '<svg viewBox="0 0 24 24" aria-hidden="true">' +
-                  '<rect x="9" y="3" width="6" height="10" rx="3" fill="currentColor"/>' +
-                  '<path d="M6.5 10.5a5.5 5.5 0 0 0 11 0M12 16v4M9 20h6" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"/>' +
-                  '</svg>';
-
-                window.__qMicActive = $micInit;
-                window.__qSyncDockMic = function(active){
-                  window.__qMicActive = !!active;
-                  var b = document.getElementById('qDockMicBtn');
-                  if (!b) return;
-                  if (active) {
-                    b.classList.add('q-mic-on');
-                    b.setAttribute('aria-label', 'Mic On');
-                  } else {
-                    b.classList.remove('q-mic-on');
-                    b.setAttribute('aria-label', 'Mic Off');
-                  }
-                };
-
-                function wireBtn(btn, onTap) {
-                  if (btn.__qWired) return;
-                  btn.__qWired = true;
-                  var lpTimer = null, lpFired = false, sx = 0, sy = 0;
-                  function clearLp(){ if (lpTimer) { clearTimeout(lpTimer); lpTimer = null; } }
-                  btn.addEventListener('pointerdown', function(e){
-                    e.stopPropagation();
-                    lpFired = false;
-                    sx = e.clientX || 0; sy = e.clientY || 0;
-                    clearLp();
-                    lpTimer = setTimeout(function(){
-                      lpFired = true;
-                      try { if (window.QNativeDock) window.QNativeDock.openMenu(); } catch(err){}
-                    }, 550);
-                  }, false);
-                  btn.addEventListener('pointermove', function(e){
-                    if (Math.abs((e.clientX || 0) - sx) > 10 || Math.abs((e.clientY || 0) - sy) > 10) clearLp();
-                  }, false);
-                  btn.addEventListener('pointerup', function(e){ e.stopPropagation(); clearLp(); }, false);
-                  btn.addEventListener('pointercancel', clearLp, false);
-                  btn.addEventListener('contextmenu', function(e){ e.preventDefault(); e.stopPropagation(); }, false);
-                  btn.addEventListener('click', function(e){
-                    e.preventDefault();
-                    e.stopPropagation();
-                    clearLp();
-                    if (lpFired) { lpFired = false; return; }
-                    onTap();
-                  }, false);
-                }
-
-                function findDockHost(bar) {
-                  var chosen = bar;
-                  var el = bar.parentElement;
-                  var depth = 0;
-                  while (el && el !== document.body && el !== document.documentElement && depth < 3) {
-                    var cs = getComputedStyle(el);
-                    var r = el.getBoundingClientRect();
-                    var isHorizFlex = (cs.display === 'flex' || cs.display === 'inline-flex') &&
-                                      cs.flexDirection.indexOf('row') === 0 &&
-                                      cs.flexWrap !== 'wrap';
-                    if (isHorizFlex && r.height > 0 && r.height <= 64) {
-                      chosen = el;
-                    } else {
-                      break;
-                    }
-                    el = el.parentElement;
-                    depth++;
-                  }
-                  return chosen;
-                }
-
-                var dockLock = false;
-                function ensureDock() {
-                  if (dockLock) return;
-                  var bar = document.getElementById('tradePill');
-                  if (!bar) return;
-                  dockLock = true;
-                  try {
-                    var host = findDockHost(bar);
-                    var wrap = document.getElementById('qDockWrap');
-                    if (!wrap) {
-                      wrap = document.createElement('div');
-                      wrap.id = 'qDockWrap';
-                      wrap.setAttribute('data-q-dock-wrap', '1');
-                    }
-
-                    var aiBtn = document.getElementById('qDockAiBtn');
-                    if (!aiBtn) {
-                      aiBtn = document.createElement('button');
-                      aiBtn.type = 'button';
-                      aiBtn.id = 'qDockAiBtn';
-                      aiBtn.setAttribute('data-q-dock', '1');
-                      aiBtn.setAttribute('aria-label', 'Switch to AI Pane');
-                      aiBtn.innerHTML = AI_SVG;
-                    }
-                    wireBtn(aiBtn, function(){
-                      try { if (window.QNativeDock) window.QNativeDock.togglePane(); } catch(err){}
-                    });
-
-                    var micBtn = document.getElementById('qDockMicBtn');
-                    if (!micBtn) {
-                      micBtn = document.createElement('button');
-                      micBtn.type = 'button';
-                      micBtn.id = 'qDockMicBtn';
-                      micBtn.setAttribute('data-q-dock', '1');
-                      micBtn.setAttribute('aria-label', 'Mic Off');
-                      micBtn.innerHTML = MIC_SVG;
-                    }
-                    wireBtn(micBtn, function(){
-                      try { if (window.QNativeDock) window.QNativeDock.toggleMic(); } catch(err){}
-                    });
-
-                    if (wrap.firstElementChild !== aiBtn || wrap.lastElementChild !== micBtn || wrap.children.length !== 2) {
-                      wrap.appendChild(aiBtn);
-                      wrap.appendChild(micBtn);
-                    }
-                    if (wrap.parentNode !== host || host.lastElementChild !== wrap) {
-                      host.appendChild(wrap);
-                    }
-                    if (cssTarget && st.parentNode !== cssTarget) {
-                      cssTarget.appendChild(st);
-                    }
-                    window.__qSyncDockMic(window.__qMicActive);
-                  } finally {
-                    dockLock = false;
-                  }
-                }
-
-                ensureDock();
-                if (!window.__qDockWired) {
-                  window.__qDockWired = true;
-                  if (document.body) {
-                    window.__qDockObs = new MutationObserver(function(){ ensureDock(); });
-                    window.__qDockObs.observe(document.body, { childList: true, subtree: true });
-                  }
-                  window.addEventListener('resize', function(){ ensureDock(); });
-                  setTimeout(ensureDock, 1500);
-                }
-              } catch(e) {}
-            })();
-        """.trimIndent()
+        // Controls now live in the native Global Control Bar below the WebView; strip any legacy injected dock.
+        val js = "(function(){['qDockWrap','qFloatDock','q-dock-btns-css'].forEach(function(id){var el=document.getElementById(id);if(el&&el.parentNode)el.parentNode.removeChild(el);});})();"
         wv.evaluateJavascript(js, null)
     }
 

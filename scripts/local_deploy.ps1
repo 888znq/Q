@@ -47,10 +47,13 @@ Write-Host "=== Installing over USB (preserving logins) ===" -ForegroundColor Cy
 & adb install -r $apk
 if ($LASTEXITCODE -ne 0) { throw "adb install failed (exit $LASTEXITCODE)" }
 
-Write-Host "=== Re-verifying Accessibility + Overlay + All Permissions ===" -ForegroundColor Cyan
+# Stop old process BEFORE granting Accessibility & Shizuku so force-stop never unbinds A11y
+& adb shell "am force-stop com.q.app; am force-stop com.q.fomo" 2>$null
+
+Write-Host "=== Granting ALL Permissions + Shizuku + Force-Binding Accessibility ===" -ForegroundColor Cyan
 $grantScript = Join-Path $PSScriptRoot "adb_grant_all.ps1"
 if (Test-Path $grantScript) {
     try { & $grantScript -Serial "" -NoLaunch } catch { Write-Host "Permission grant warning: $($_.Exception.Message)" -ForegroundColor Yellow }
 }
-& adb shell 'am force-stop com.q.app; am start -n com.q.app/.PermGateActivity'
-Write-Host ("=== DONE: Installed versionCode=$nextVc (total {0:N1}s) ===" -f $sw.Elapsed.TotalSeconds) -ForegroundColor Green
+& adb shell 'am start -n com.q.app/.PermGateActivity'
+Write-Output ("=== DONE: Installed versionCode=$nextVc (total {0:N1}s) ===" -f $sw.Elapsed.TotalSeconds)

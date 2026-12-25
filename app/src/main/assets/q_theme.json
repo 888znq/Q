@@ -1,0 +1,18 @@
+{
+    "bg": "#04020F",
+  "surface": "#0B1045",
+    "row_alt": "#060A3A",
+  "accent": "#FF8800",
+  "green": "#00FF85",
+  "off_bg": "#181E52",
+  "warn": "#FFD166",
+  "danger": "#FF3D5A",
+  "text_pri": "#EEF4FF",
+  "text_sec": "#93A6C8",
+                                                "card_stroke": "#182266",
+                                                                                                                                                                        "orb_accent": "#10B981",
+                                                                                    "orb_core_light": "#D1FAE5",
+                                                                                    "orb_core_mid": "#047857",
+                                                                                    "orb_core_deep": "#022C22",
+                                                                                    "orb_halo": "#34D399"
+                        }

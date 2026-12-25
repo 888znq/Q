@@ -85,6 +85,136 @@ object PatchOrchestrator {
 
     fun activeAiLabel(): String = ClaudeAskBridge.providerLabel(claudeWebProvider?.invoke()?.url)
 
+    @Volatile var onActiveRepoChanged: ((String) -> Unit)? = null
+
+    fun getActiveRepo(): String = activeRepo
+
+    fun getActivePreviewUrl(): String = GitHubRepoEngine.resolvePreviewUrl(activityRef, activeRepo)
+
+    fun switchActiveRepo(repoName: String, customUrl: String? = null) {
+        val clean = GitHubRepoEngine.shortRepoKey(repoName)
+        if (clean.isBlank()) return
+        activeRepo = clean
+        val act = activityRef
+        if (act != null) {
+            if (!customUrl.isNullOrBlank()) {
+                GitHubRepoEngine.saveCustomPreviewUrl(act, clean, customUrl)
+            }
+            val url = GitHubRepoEngine.resolvePreviewUrl(act, clean)
+            act.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putString(KEY_ACTIVE_REPO, activeRepo)
+                .putString(KEY_TOP_URL, url)
+                .apply()
+            mainHandler.post {
+                topWebViewRef?.clearCache(true)
+                topWebViewRef?.loadUrl(url)
+            }
+        }
+        HawkeyeEngine.githubRepo = clean.substringAfter('/')
+        sessionReady = false
+        lastCapturedPatchHash = 0
+        syncPayloadVisual()
+        setProgress(0, "#00F5D4", "REPO: $activeRepo")
+        LocalRepoCache.prewarm(activeRepo) { log(it) }
+        flash("REPO -> $activeRepo", GitHubRepoEngine.resolvePreviewUrl(act, activeRepo), "cyan")
+        log("Active repo switched -> $activeRepo")
+        mainHandler.post { runCatching { onActiveRepoChanged?.invoke(activeRepo) } }
+    }
+
+    fun showRepoPickerDialog(activity: Activity? = activityRef) {
+        val act = activity ?: return
+        flash("LOADING REPOS", "Fetching 888znq repositories...", "cyan")
+        io.execute {
+            val repos = runCatching { GitHubRepoEngine.listUserRepos(act) }
+                .getOrElse { GitHubRepoEngine.getCachedRepos(act) }
+            mainHandler.post {
+                val labels = mutableListOf<String>()
+                val keys = mutableListOf<String>()
+                for (r in repos) {
+                    val key = GitHubRepoEngine.shortRepoKey(r.fullName)
+                    val isCur = key.equals(activeRepo, ignoreCase = true)
+                    val tag = when {
+                        r.name.equals("FFTBOT", ignoreCase = true) -> "RENDER"
+                        r.hasPages -> "PAGES"
+                        r.homepage.startsWith("http", true) -> "WEB"
+                        else -> "CODE"
+                    }
+                    val lock = if (r.isPrivate) " [PRIV]" else ""
+                    labels.add("${if (isCur) "★ " else ""}$key [$tag]$lock")
+                    keys.add(key)
+                }
+                labels.add("+ Enter Custom Repo (owner/repo)")
+                labels.add("✎ Edit Preview URL ($activeRepo)")
+                labels.add("🔑 Set GitHub Token (PAT)")
+
+                AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                    .setTitle("Target Repo (now: $activeRepo)")
+                    .setItems(labels.toTypedArray()) { _, which ->
+                        when {
+                            which < keys.size -> switchActiveRepo(keys[which])
+                            which == keys.size -> {
+                                val inp = EditText(act).apply {
+                                    hint = "e.g. PTT or 888znq/QFomo"
+                                    isSingleLine = true
+                                }
+                                AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                                    .setTitle("Custom GitHub Repo")
+                                    .setView(inp)
+                                    .setPositiveButton("Select") { _, _ ->
+                                        val v = inp.text.toString().trim()
+                                        if (v.isNotEmpty()) switchActiveRepo(v)
+                                    }
+                                    .setNegativeButton("Cancel", null)
+                                    .show()
+                            }
+                            which == keys.size + 1 -> {
+                                val curUrl = getActivePreviewUrl()
+                                val inp = EditText(act).apply {
+                                    setText(curUrl)
+                                    hint = "https://..."
+                                    isSingleLine = true
+                                }
+                                AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                                    .setTitle("Preview URL for $activeRepo")
+                                    .setView(inp)
+                                    .setPositiveButton("Save & Load") { _, _ ->
+                                        val raw = inp.text.toString().trim()
+                                        if (raw.isNotEmpty()) {
+                                            val u = if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) raw else "https://$raw"
+                                            switchActiveRepo(activeRepo, u)
+                                        }
+                                    }
+                                    .setNegativeButton("Cancel", null)
+                                    .show()
+                            }
+                            else -> {
+                                val inp = EditText(act).apply {
+                                    hint = "ghp_... (repo scope)"
+                                    isSingleLine = true
+                                }
+                                AlertDialog.Builder(act, android.R.style.Theme_DeviceDefault_Dialog_Alert)
+                                    .setTitle("GitHub Personal Access Token")
+                                    .setView(inp)
+                                    .setPositiveButton("Save") { _, _ ->
+                                        val tok = inp.text.toString().trim()
+                                        if (tok.isNotEmpty()) {
+                                            GitHubRepoEngine.setManualPat(act, tok)
+                                            flash("PAT SAVED", "GitHub direct pipeline armed", "green")
+                                            LocalRepoCache.prewarm(activeRepo) { log(it) }
+                                        }
+                                    }
+                                    .setNegativeButton("Cancel", null)
+                                    .show()
+                            }
+                        }
+                    }
+                    .setNegativeButton("Close", null)
+                    .show()
+            }
+        }
+    }
+
     fun setUseClaudePane(enabled: Boolean) {
         useClaudePane = enabled
         log("Patch backend switched -> ${if (enabled) "AI Pane (${activeAiLabel()})" else "Direct Gemini API"}")
@@ -121,10 +251,13 @@ object PatchOrchestrator {
         mainHandler.post {
             awaitingReloadVerify = true
             pendingReloadSummary = summary
+            val baseUrl = getActivePreviewUrl()
+            val clean = baseUrl.replace(Regex("([?&])_r=\\d+&?"), "$1").trimEnd('?', '&')
+            val sep = if (clean.contains("?")) "&" else "?"
             setProgress(96, "#00F5D4", "RELOADING & VERIFYING...")
-            flash("RELOADING FFTBOT", summary.take(72), "cyan")
+            flash("RELOADING $activeRepo", summary.take(72), "cyan")
             topWebViewRef?.clearCache(true)
-            topWebViewRef?.loadUrl(DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis())
+            topWebViewRef?.loadUrl("$clean${sep}_r=${System.currentTimeMillis()}")
             reloadFallbackRunnable?.let { mainHandler.removeCallbacks(it) }
             val fb = Runnable {
                 if (awaitingReloadVerify) {
@@ -147,7 +280,7 @@ object PatchOrchestrator {
             log("PATCH VERIFIED LIVE: $summary | DOM=$domInfo")
             updateHotCacheLoop("VERIFIED LIVE: $summary", "")
             ThirdEyeLoopController.completeLoop("VERIFIED LIVE")
-            emitVoice("[STAGE: PATCH_VERIFIED_LIVE] $summary. FFTBOT finished reloading ($url). Live DOM check: $domInfo. You may now confirm to Chandan that the patch is live.")
+            emitVoice("[STAGE: PATCH_VERIFIED_LIVE] $summary. $activeRepo finished reloading ($url). Live DOM check: $domInfo. You may now confirm to Chandan that the patch is live.")
         }
         if (wv != null) {
             wv.evaluateJavascript(checkJs) { raw ->
@@ -186,16 +319,26 @@ object PatchOrchestrator {
 
         io.execute {
             try {
+                val fullRepo = GitHubRepoEngine.fullRepoName(activeRepo)
+                val fileMap = LocalRepoCache.getFileMapSummary(activeRepo, 65)
                 val slice = buildAutoSlice(activeRepo, userPrompt)
+                val isFft = activeRepo.equals("FFTBOT", ignoreCase = true)
                 val payload = buildString {
-                    append("[USER REQUEST - Repo: 888znq/").append(activeRepo).append("]\n")
+                    append("[USER REQUEST - Repo: ").append(fullRepo).append("]\n")
                     append(userPrompt).append("\n\n")
+                    if (fileMap.isNotBlank() && !isFft) {
+                        append("[REPO FILE MAP]\n").append(fileMap).append("\n\n")
+                    }
                     if (slice.isNotBlank()) {
                         append("[LIVE SOURCE CODE]\n")
                         append(slice).append("\n\n")
                     }
                     append("[STRICT PATCH RULES]\n")
-                    append("1. Preserve exact requested target (e.g. line color vs background color). Check <style id=\"fft-5color-lock\"> in public/index.html because !important rules there can override :root colors.\n")
+                    if (isFft) {
+                        append("1. Preserve exact requested target (e.g. line color vs background color). Check <style id=\"fft-5color-lock\"> in public/index.html because !important rules there can override :root colors.\n")
+                    } else {
+                        append("1. Preserve exact requested target and edit ONLY files belonging to ").append(fullRepo).append(".\n")
+                    }
                     append("2. If you need exact lines from another file or line range first, reply ONLY with:\n")
                     append(TOK_PULL).append("\nrelative/path:start-end\n").append(TOK_END_PULL).append("\n")
                     append("3. Otherwise reply with ONE fenced code block containing ONLY exact Find-and-Replace blocks:\n")
@@ -310,14 +453,16 @@ object PatchOrchestrator {
         dpVal = dp
         onFlashRef = onFlash
 
+        GitHubRepoEngine.init(activity)
         val prefs = activity.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         activeRepo = prefs.getString(KEY_ACTIVE_REPO, "FFTBOT") ?: "FFTBOT"
 
-        // Migrate any old fftbot-ofa6 or drvbot top URL straight to fftbot-8edi.onrender.com
+        // Migrate any old fftbot-ofa6 or drvbot top URL straight to active repo URL
         val savedTop = prefs.getString(KEY_TOP_URL, "") ?: ""
         if (savedTop.isBlank() || savedTop.contains("fftbot-ofa6") || savedTop.contains("drvbot-bridge")) {
-            prefs.edit().putString(KEY_TOP_URL, DevHubClient.FFTBOT_RENDER_URL).apply()
-            mainHandler.post { topWebView.loadUrl(DevHubClient.FFTBOT_RENDER_URL) }
+            val initUrl = getActivePreviewUrl()
+            prefs.edit().putString(KEY_TOP_URL, initUrl).apply()
+            mainHandler.post { topWebView.loadUrl(initUrl) }
         }
 
         // Configure Always-On HotCache endpoints for Gemini 4 Live
@@ -937,6 +1082,65 @@ object PatchOrchestrator {
                     }
                 }
             }
+            // UNIVERSAL DIRECT GITHUB PIPELINE for any non-FFTBOT repository
+            if (!isFftbot) {
+                val edits = files.map { GitHubRepoEngine.FileEdit(it.path, it.patchBody) }
+                val msg = "Q universal patch (${files.size} file): ${files.joinToString { it.path }.take(64)}"
+                val ghRes = GitHubRepoEngine.applyAndCommitFiles(activityRef, activeRepo, edits, msg)
+                if (!ghRes.ok) {
+                    if (ghRes.errorCode == "NO_GH_PAT") {
+                        mainHandler.post { handleLoopError("GITHUB PAT MISSING", ghRes.error) }
+                    } else if (ghRes.errorCode in setOf("CHUNK_NOT_FOUND", "AMBIGUOUS_MATCH", "MALFORMED_BLOCK", "EMPTY_OLD", "SYNTAX_GUARD", "NO_OP")) {
+                        mainHandler.post {
+                            triggerSelfRepair(ghRes.failPath.ifBlank { files.first().path }, ghRes.errorCode, ghRes.error, ghRes.actualSnippet, ghRes.snippetLineStart, ghRes.snippetLineEnd)
+                        }
+                    } else {
+                        mainHandler.post { handleLoopError("GITHUB COMMIT ERROR", ghRes.error) }
+                    }
+                    return@execute
+                }
+
+                val commitSha = ghRes.commitSha
+                val shortSha = commitSha.take(7)
+                val batch = ghRes.committedFiles.map { (p, prevSha, sha) -> CommittedFile(activeRepo, p, prevSha, sha) }
+                for (fp in files) LocalRepoCache.applyPatchToRam(activeRepo, fp.path, fp.patchBody)
+                synchronized(lastCommitBatch) {
+                    lastCommitBatch.clear()
+                    lastCommitBatch.addAll(batch)
+                }
+
+                val fullName = GitHubRepoEngine.fullRepoName(activeRepo)
+                val previewUrl = getActivePreviewUrl()
+                log("Atomic GitHub commit $fullName @ $shortSha (${batch.size} file)")
+                mainHandler.post {
+                    setProgress(86, "#10B981", "PUSHED $activeRepo @ $shortSha")
+                    flash("PATCHED & PUSHED", "$fullName @ $shortSha (${batch.size} file)", "green")
+                    updateHotCacheLoop("COMMITTED $activeRepo @ $shortSha", "")
+                }
+
+                if (GitHubRepoEngine.isGitHubPagesUrl(previewUrl)) {
+                    mainHandler.post {
+                        setProgress(88, "#F59E0B", "WATCHING PAGES ($shortSha)...")
+                        flash("PAGES BUILDING", "Waiting for $activeRepo @ $shortSha...", "amber")
+                    }
+                    GitHubRepoEngine.pollGitHubPagesDeploy(activityRef, activeRepo, commitSha) { pct, lbl ->
+                        mainHandler.post { setProgress(pct, "#F59E0B", lbl) }
+                    }
+                    beginReloadVerification("$activeRepo Pages live ($shortSha)")
+                } else if (GitHubRepoEngine.isWebPreviewRepo(activityRef, activeRepo)) {
+                    beginReloadVerification("$activeRepo pushed ($shortSha)")
+                } else {
+                    mainHandler.post {
+                        busy.set(false)
+                        setProgress(100, "#10B981", "$activeRepo COMMITTED ($shortSha)")
+                        flash("$activeRepo PUSHED", "Committed $shortSha to $fullName", "green")
+                        ThirdEyeLoopController.completeLoop("COMMITTED $shortSha")
+                        emitVoice("[STAGE: PATCH_VERIFIED_LIVE] Committed ${batch.size} file(s) to $fullName ($shortSha). You may now confirm to Chandan that the patch is pushed.")
+                    }
+                }
+                return@execute
+            }
+
             val batch = mutableListOf<CommittedFile>()
             var lastSha = ""
 
@@ -985,15 +1189,7 @@ object PatchOrchestrator {
                 updateHotCacheLoop("COMMITTED $activeRepo @ ${lastSha.take(7)}", "")
             }
 
-            if (isFftbot) {
-                val (beforeEtag, beforeBoot) = try { preDeployFut?.get(3, java.util.concurrent.TimeUnit.SECONDS) ?: ("" to 0L) } catch (_: Throwable) { "" to 0L }; pollRenderDeployDirect(lastSha, beforeEtag, beforeBoot, touchedPublicOnly)
-            } else {
-                mainHandler.post {
-                    busy.set(false)
-                    setProgress(100, "#10B981", "Q COMMITTED (${lastSha.take(7)})")
-                    flash("Q PATCH COMPLETE", "Pushed ${lastSha.take(7)} to 888znq/Q", "green")
-                }
-            }
+            val (beforeEtag, beforeBoot) = try { preDeployFut?.get(3, java.util.concurrent.TimeUnit.SECONDS) ?: ("" to 0L) } catch (_: Throwable) { "" to 0L }; pollRenderDeployDirect(lastSha, beforeEtag, beforeBoot, touchedPublicOnly)
         }
     }
 
@@ -1367,15 +1563,14 @@ object PatchOrchestrator {
 
     private fun showControlDrawer() {
         val act = activityRef ?: return
-        val otherRepo = if (activeRepo == "FFTBOT") "Q" else "FFTBOT"
         val trail = synchronized(logs) { logs.takeLast(14).joinToString("\n") }
         val items = arrayOf(
             "Capture & Apply Last AI Patch Now",
-            "Switch Target Repo -> $otherRepo (now: $activeRepo)",
+            "Switch Target Repo (now: $activeRepo)",
             "Sync FFTBOT Hot Cache Now",
             "Mark Session READY (Cyan \u25B2)",
             "Rollback Last Patch (${lastCommitBatch.size} file)",
-            "Hard Reload FFTBOT Top Pane",
+            "Hard Reload $activeRepo Top Pane",
             "Reset Loop / Clear Busy",
             "View Patch Loop Logs"
         )
@@ -1398,16 +1593,7 @@ object PatchOrchestrator {
                             bridge?.captureLatestFromPage()
                         }
                     }
-                    1 -> {
-                        activeRepo = otherRepo
-                        act.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-                            .edit().putString(KEY_ACTIVE_REPO, activeRepo).apply()
-                        sessionReady = false
-                        syncPayloadVisual()
-                        setProgress(0, "#00F5D4", "REPO: $activeRepo Â· TAP RED \u25B2")
-                        LocalRepoCache.prewarm(activeRepo) { log(it) }
-                        flash("REPO -> $activeRepo", "Tap Red \u25B2 to init $activeRepo", "cyan")
-                    }
+                    1 -> showRepoPickerDialog(act)
                     2 -> {
                         refreshHotCacheOnce(force = true)
                         flash("HOT CACHE SYNCING", "Pulling today's FFTBOT trades...", "cyan")
@@ -1421,9 +1607,12 @@ object PatchOrchestrator {
                     }
                     4 -> rollbackLastBatch()
                     5 -> {
+                        val u = getActivePreviewUrl()
+                        val clean = u.replace(Regex("([?&])_r=\\d+&?"), "$1").trimEnd('?', '&')
+                        val sep = if (clean.contains("?")) "&" else "?"
                         topWebViewRef?.clearCache(true)
-                        topWebViewRef?.loadUrl(DevHubClient.FFTBOT_RENDER_URL + "?_r=" + System.currentTimeMillis())
-                        flash("RELOADING FFTBOT", DevHubClient.FFTBOT_RENDER_URL, "cyan")
+                        topWebViewRef?.loadUrl("$clean${sep}_r=${System.currentTimeMillis()}")
+                        flash("RELOADING $activeRepo", u, "cyan")
                     }
                     6 -> {
                         cancelActiveLoop("Manual reset")

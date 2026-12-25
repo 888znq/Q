@@ -3,11 +3,15 @@ package com.q.app
 import android.accessibilityservice.AccessibilityService
 import android.util.Log
 import android.view.accessibility.AccessibilityEvent
+import com.q.app.fastvoice.CommandRegistry
+import com.q.app.fastvoice.FastAccessibilityActuator
+import com.q.app.fastvoice.FastVoiceService
+import com.q.app.fastvoice.TeachOverlayController
 
 class MyAccessibilityService : AccessibilityService() {
 
     companion object {
-        private const val TAG = "HawkeyeA11y"
+        private const val TAG = "QUnifiedA11y"
         @Volatile var instance: MyAccessibilityService? = null
         @Volatile var isRunning: Boolean = false
         @Volatile var lastPackage: String = "(none)"
@@ -19,12 +23,20 @@ class MyAccessibilityService : AccessibilityService() {
         instance = this
         isRunning = true
         lastEventEpochMs = System.currentTimeMillis()
-        Log.i(TAG, "Hawkeye passive AccessibilityService connected")
-        HawkeyeEngine.ensureRunning(applicationContext)
-        HawkeyeEngine.ingestLocal("OK", "L1", "P04", "E05", "S1", null, "AccessibilityService online (Hot-DOM armed)")
+        Log.i(TAG, "Unified AccessibilityService connected (Hawkeye + Bare-Metal FastVoice)")
+
+        val warmCtx = applicationContext
+        Thread({ CommandRegistry.init(warmCtx) }, "QWarm").start()
+        TeachOverlayController.attach(this)
+        if (!MainActivity.isIdeModeActive) {
+            FastVoiceService.startSafely(this)
+        }
+
+        HawkeyeEngine.ensureRunning(warmCtx)
+        HawkeyeEngine.ingestLocal("OK", "L1", "P04", "E05", "S1", null, "Unified AccessibilityService online (Hot-DOM + FastVoice armed)")
         HawkeyeDomCache.warmHotDomAsync(force = true)
-        if (HawkeyeEngine.isHudEnabled(applicationContext)) {
-            HawkeyeOverlay.showDot(applicationContext)
+        if (HawkeyeEngine.isHudEnabled(warmCtx)) {
+            HawkeyeOverlay.showDot(warmCtx)
         }
     }
 
@@ -34,7 +46,11 @@ class MyAccessibilityService : AccessibilityService() {
         if (!pkg.isNullOrBlank()) lastPackage = pkg
         lastEventEpochMs = System.currentTimeMillis()
 
-        HawkeyeDomCache.warmHotDomAsync(force = false)
+        // Suppress background DOM Binder scrapes during live macro batch replay to prevent IPC contention
+        if (!FastAccessibilityActuator.isBatchRunning) {
+            FastAccessibilityActuator.warmHotDomAsync(force = false)
+            HawkeyeDomCache.warmHotDomAsync(force = false)
+        }
 
         val txt = event.text.joinToString(" ") { it?.toString().orEmpty() }.orEmpty().trim()
         if (txt.isNotBlank()) {
@@ -56,6 +72,7 @@ class MyAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
+        TeachOverlayController.onAccessibilityDisconnected()
         if (instance === this) instance = null
         isRunning = false
         HawkeyeOverlay.hideDomBoxes()

@@ -25,11 +25,9 @@ import android.os.Process
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.view.Gravity
-import android.widget.Button
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
-import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
 import rikka.shizuku.Shizuku
@@ -46,29 +44,44 @@ object QPerms {
         val detail: String,
         val kind: Kind,
         val granted: Boolean,
-        val androidPerm: String? = null
+        val androidPerm: String? = null,
+        val core: Boolean = false
     )
 
     private fun listed(c: Context, key: String, cls: Class<*>): Boolean =
-        (Settings.Secure.getString(c.contentResolver, key) ?: "").split(':')
+        (Settings.Secure.getString(c.contentResolver, key) ?: "")
+            .split(':')
             .any { ComponentName.unflattenFromString(it) == ComponentName(c, cls) }
 
     private fun hasPerm(c: Context, perm: String): Boolean =
         c.checkSelfPermission(perm) == PackageManager.PERMISSION_GRANTED
 
+    @Suppress("DEPRECATION")
+    private fun appOpAllowed(c: Context, opStr: String): Boolean = runCatching {
+        val ops = c.getSystemService(AppOpsManager::class.java) ?: return false
+        ops.checkOpNoThrow(opStr, Process.myUid(), c.packageName) == AppOpsManager.MODE_ALLOWED
+    }.getOrDefault(false)
+
     fun allGrantableAndroidPerms(): List<String> {
         val list = mutableListOf(
-            "android.permission.READ_LOGS",
             "android.permission.WRITE_SECURE_SETTINGS",
+            "android.permission.READ_LOGS",
             "android.permission.DUMP",
+            "android.permission.PACKAGE_USAGE_STATS",
+            "android.permission.GET_APP_OPS_STATS",
+            "android.permission.BATTERY_STATS",
+            "android.permission.CHANGE_CONFIGURATION",
+            "android.permission.SET_ANIMATION_SCALE",
             Manifest.permission.RECORD_AUDIO,
             Manifest.permission.CAMERA,
             Manifest.permission.ACCESS_FINE_LOCATION,
             Manifest.permission.ACCESS_COARSE_LOCATION,
             Manifest.permission.READ_CONTACTS,
             Manifest.permission.WRITE_CONTACTS,
+            Manifest.permission.GET_ACCOUNTS,
             Manifest.permission.READ_PHONE_STATE,
             Manifest.permission.CALL_PHONE,
+            Manifest.permission.READ_PHONE_NUMBERS,
             Manifest.permission.READ_CALL_LOG,
             Manifest.permission.WRITE_CALL_LOG,
             Manifest.permission.ANSWER_PHONE_CALLS,
@@ -82,6 +95,7 @@ object QPerms {
         if (Build.VERSION.SDK_INT >= 29) {
             list.add(Manifest.permission.ACCESS_BACKGROUND_LOCATION)
             list.add(Manifest.permission.ACTIVITY_RECOGNITION)
+            list.add(Manifest.permission.ACCESS_MEDIA_LOCATION)
         }
         if (Build.VERSION.SDK_INT >= 31) {
             list.add(Manifest.permission.BLUETOOTH_CONNECT)
@@ -94,6 +108,7 @@ object QPerms {
             list.add(Manifest.permission.READ_MEDIA_VIDEO)
             list.add(Manifest.permission.READ_MEDIA_AUDIO)
             list.add(Manifest.permission.NEARBY_WIFI_DEVICES)
+            list.add("android.permission.BODY_SENSORS_BACKGROUND")
         } else {
             list.add(Manifest.permission.READ_EXTERNAL_STORAGE)
             list.add(Manifest.permission.WRITE_EXTERNAL_STORAGE)
@@ -104,500 +119,606 @@ object QPerms {
     @Suppress("DEPRECATION")
     fun allItems(c: Context): List<PermItem> {
         val sdk = Build.VERSION.SDK_INT
-        val ops = c.getSystemService(AppOpsManager::class.java)
         val power = c.getSystemService(PowerManager::class.java)
         val nm = c.getSystemService(NotificationManager::class.java)
         val dpm = c.getSystemService(DevicePolicyManager::class.java)
         val am = c.getSystemService(AlarmManager::class.java)
 
+        val a11yEnabled = runCatching {
+            Settings.Secure.getInt(c.contentResolver, Settings.Secure.ACCESSIBILITY_ENABLED, 0) == 1
+        }.getOrDefault(false)
+        val a11yListed = listed(c, "enabled_accessibility_services", MyAccessibilityService::class.java)
+        val a11yOk = MyAccessibilityService.isRunning || (a11yEnabled && a11yListed)
+
         val out = mutableListOf<PermItem>()
 
-        // 1. Special & Deep System
+        // 1. Core System Capabilities
         out += PermItem(
-            "a11y", "Accessibility Service (Hot-DOM Vision)",
-            if (MyAccessibilityService.isRunning) "Bound & scraping live UI" else "Required for live screen DOM & error vision",
-            Kind.SPECIAL,
-            MyAccessibilityService.isRunning || listed(c, "enabled_accessibility_services", MyAccessibilityService::class.java)
+            "a11y", "Accessibility Service",
+            if (MyAccessibilityService.isRunning) "Bound & live (Hot-DOM + FastVoice)"
+            else if (a11yListed) "Enabled in settings (binding...)"
+            else "Tap to enable or run adb_grant_all.ps1",
+            Kind.SPECIAL, a11yOk, core = true
         )
         out += PermItem(
-            "shizuku", "Shizuku Privileged Shell",
-            ShizukuShell.statusDetail(c),
-            Kind.SPECIAL,
-            ShizukuShell.isReady()
+            "mic", "Microphone",
+            "Normal bare-metal voice + IDE Gemini Live",
+            Kind.RUNTIME, hasPerm(c, Manifest.permission.RECORD_AUDIO), Manifest.permission.RECORD_AUDIO, core = true
         )
         out += PermItem(
-            "overlay", "Draw Over Other Apps",
-            "Floating HUD dot & visual DOM boxes",
-            Kind.SPECIAL,
-            Settings.canDrawOverlays(c)
+            "overlay", "Draw Over Apps",
+            "Teach overlay, tap flashes & HUD",
+            Kind.SPECIAL, Settings.canDrawOverlays(c), core = true
         )
         out += PermItem(
-            "battery", "Unrestricted Battery (Doze Whitelist)",
-            "Keep Hawkeye & probes alive in background",
-            Kind.SPECIAL,
-            power.isIgnoringBatteryOptimizations(c.packageName)
+            "battery", "Unrestricted Battery",
+            "Keep voice & background sync alive",
+            Kind.SPECIAL, power?.isIgnoringBatteryOptimizations(c.packageName) == true, core = true
         )
         out += PermItem(
-            "usage", "Usage Access Stats",
-            "App & foreground process telemetry",
-            Kind.SPECIAL,
-            ops.checkOpNoThrow(AppOpsManager.OPSTR_GET_USAGE_STATS, Process.myUid(), c.packageName) == AppOpsManager.MODE_ALLOWED
+            "all_files", "All Files Storage",
+            "Direct local storage & export access",
+            Kind.SPECIAL, sdk < 30 || Environment.isExternalStorageManager(), core = true
+        )
+        out += PermItem(
+            "usage", "Usage Stats",
+            "Foreground app detection",
+            Kind.SPECIAL, appOpAllowed(c, AppOpsManager.OPSTR_GET_USAGE_STATS), core = true
         )
         out += PermItem(
             "notif_listener", "Notification Access",
-            "Monitor system & app notifications",
-            Kind.SPECIAL,
-            listed(c, "enabled_notification_listeners", QNotifyService::class.java)
-        )
-        out += PermItem(
-            "all_files", "All Files Storage Access",
-            "Full internal storage read/write",
-            Kind.SPECIAL,
-            sdk < 30 || Environment.isExternalStorageManager()
+            "Live notification telemetry",
+            Kind.SPECIAL, listed(c, "enabled_notification_listeners", QNotifyService::class.java), core = true
         )
         out += PermItem(
             "write_settings", "Modify System Settings",
-            "System settings control",
-            Kind.SPECIAL,
-            Settings.System.canWrite(c)
+            "Brightness, rotation & system toggles",
+            Kind.SPECIAL, Settings.System.canWrite(c), core = true
         )
         out += PermItem(
-            "install_pkgs", "Install Unknown Apps",
-            "Allow direct APK updates",
-            Kind.SPECIAL,
-            c.packageManager.canRequestPackageInstalls()
+            "install_apk", "Install Packages",
+            "Self-update & APK deploy",
+            Kind.SPECIAL, c.packageManager.canRequestPackageInstalls(), core = true
         )
         out += PermItem(
-            "dnd", "Do Not Disturb Access",
-            "Notification policy control",
-            Kind.SPECIAL,
-            nm.isNotificationPolicyAccessGranted
+            "exact_alarm", "Exact Alarms",
+            "Precision timers & routines",
+            Kind.SPECIAL, sdk < 31 || (am?.canScheduleExactAlarms() == true), core = true
         )
-        out += PermItem(
-            "admin", "Device Admin (QAdmin)",
-            "Administrative device capabilities",
-            Kind.SPECIAL,
-            dpm.isAdminActive(ComponentName(c, QAdmin::class.java))
-        )
-        if (sdk >= 31) {
+        if (sdk >= 33) {
             out += PermItem(
-                "exact_alarm", "Alarms & Reminders (Exact Alarm)",
-                "Precise background probe scheduling",
-                Kind.SPECIAL,
-                am.canScheduleExactAlarms()
+                "post_notif", "Post Notifications",
+                "Foreground FastVoice service notification",
+                Kind.RUNTIME, hasPerm(c, Manifest.permission.POST_NOTIFICATIONS), Manifest.permission.POST_NOTIFICATIONS, core = true
             )
         }
 
-        // 2. ADB / Shizuku Privileged Permissions
-        out += PermItem("read_logs", "READ_LOGS (Full Logcat)", "Read Android system & app logs", Kind.ADB_PRIV, hasPerm(c, "android.permission.READ_LOGS"), "android.permission.READ_LOGS")
-        out += PermItem("write_secure", "WRITE_SECURE_SETTINGS", "Secure settings access", Kind.ADB_PRIV, hasPerm(c, "android.permission.WRITE_SECURE_SETTINGS"), "android.permission.WRITE_SECURE_SETTINGS")
-        out += PermItem("dump", "DUMP (Dumpsys Diagnostics)", "Deep system service dumps", Kind.ADB_PRIV, hasPerm(c, "android.permission.DUMP"), "android.permission.DUMP")
+        // 2. Privileged ADB & Shizuku Superpowers
+        out += PermItem(
+            "shizuku", "Shizuku Shell (UID 2000)",
+            ShizukuShell.statusDetail(c),
+            Kind.SPECIAL, ShizukuShell.isReady()
+        )
+        out += PermItem(
+            "dnd", "Do Not Disturb Control",
+            "Voice DND / silent / ring control",
+            Kind.SPECIAL, nm?.isNotificationPolicyAccessGranted == true
+        )
+        out += PermItem(
+            "admin", "Device Admin (Screen Lock)",
+            "Instant lock-screen voice reflex",
+            Kind.SPECIAL, dpm?.isAdminActive(ComponentName(c, QAdmin::class.java)) == true
+        )
+        out += PermItem(
+            "project_media", "Project Media (Screen Capture)",
+            "Zero-prompt screen capture AppOp",
+            Kind.ADB_PRIV, appOpAllowed(c, "android:project_media")
+        )
+        out += PermItem(
+            "write_secure", "WRITE_SECURE_SETTINGS",
+            "Direct secure & global toggles",
+            Kind.ADB_PRIV, hasPerm(c, "android.permission.WRITE_SECURE_SETTINGS"), "android.permission.WRITE_SECURE_SETTINGS"
+        )
+        out += PermItem(
+            "read_logs", "READ_LOGS",
+            "Live on-device logcat inspection",
+            Kind.ADB_PRIV, hasPerm(c, "android.permission.READ_LOGS"), "android.permission.READ_LOGS"
+        )
+        out += PermItem(
+            "dump", "DUMP",
+            "System service telemetry dumps",
+            Kind.ADB_PRIV, hasPerm(c, "android.permission.DUMP"), "android.permission.DUMP"
+        )
+        out += PermItem(
+            "app_ops_stats", "GET_APP_OPS_STATS",
+            "Inspect AppOps across system",
+            Kind.ADB_PRIV, hasPerm(c, "android.permission.GET_APP_OPS_STATS"), "android.permission.GET_APP_OPS_STATS"
+        )
+        out += PermItem(
+            "battery_stats", "BATTERY_STATS",
+            "Deep battery & wake diagnostics",
+            Kind.ADB_PRIV, hasPerm(c, "android.permission.BATTERY_STATS"), "android.permission.BATTERY_STATS"
+        )
+        out += PermItem(
+            "change_cfg", "CHANGE_CONFIGURATION",
+            "System locale & font scaling",
+            Kind.ADB_PRIV, hasPerm(c, "android.permission.CHANGE_CONFIGURATION"), "android.permission.CHANGE_CONFIGURATION"
+        )
+        out += PermItem(
+            "anim_scale", "SET_ANIMATION_SCALE",
+            "Zero-delay UI animation tuning",
+            Kind.ADB_PRIV, hasPerm(c, "android.permission.SET_ANIMATION_SCALE"), "android.permission.SET_ANIMATION_SCALE"
+        )
 
-        // 3. Every Runtime Permission
+        // 3. Hardware & Runtime Suite
         fun addRt(id: String, title: String, perm: String) {
             out += PermItem(id, title, perm.substringAfterLast('.'), Kind.RUNTIME, hasPerm(c, perm), perm)
         }
-
-        addRt("mic", "Microphone (Voice / Mic Mode)", Manifest.permission.RECORD_AUDIO)
-        addRt("cam", "Camera", Manifest.permission.CAMERA)
-        if (sdk >= 33) addRt("post_notif", "Post Notifications", Manifest.permission.POST_NOTIFICATIONS)
-        addRt("loc_fine", "Location (Precise / Fine)", Manifest.permission.ACCESS_FINE_LOCATION)
-        addRt("loc_coarse", "Location (Approximate / Coarse)", Manifest.permission.ACCESS_COARSE_LOCATION)
-        if (sdk >= 29) addRt("loc_bg", "Location (All The Time / Background)", Manifest.permission.ACCESS_BACKGROUND_LOCATION)
-        addRt("contacts_r", "Contacts (Read)", Manifest.permission.READ_CONTACTS)
-        addRt("contacts_w", "Contacts (Write)", Manifest.permission.WRITE_CONTACTS)
+        addRt("cam", "Camera & Torch", Manifest.permission.CAMERA)
+        addRt("loc_fine", "Precise Location", Manifest.permission.ACCESS_FINE_LOCATION)
+        addRt("loc_coarse", "Coarse Location", Manifest.permission.ACCESS_COARSE_LOCATION)
+        if (sdk >= 29) {
+            addRt("loc_bg", "Background Location", Manifest.permission.ACCESS_BACKGROUND_LOCATION)
+            addRt("activity_rec", "Activity Recognition", Manifest.permission.ACTIVITY_RECOGNITION)
+            addRt("media_loc", "Media Location", Manifest.permission.ACCESS_MEDIA_LOCATION)
+        }
+        addRt("contacts_r", "Read Contacts", Manifest.permission.READ_CONTACTS)
+        addRt("contacts_w", "Write Contacts", Manifest.permission.WRITE_CONTACTS)
+        addRt("accounts", "Device Accounts", Manifest.permission.GET_ACCOUNTS)
         addRt("phone_state", "Phone State", Manifest.permission.READ_PHONE_STATE)
-        addRt("phone_call", "Make Phone Calls", Manifest.permission.CALL_PHONE)
-        addRt("call_log_r", "Call Logs (Read)", Manifest.permission.READ_CALL_LOG)
-        addRt("call_log_w", "Call Logs (Write)", Manifest.permission.WRITE_CALL_LOG)
-        addRt("phone_ans", "Answer Phone Calls", Manifest.permission.ANSWER_PHONE_CALLS)
-        addRt("sms_r", "SMS (Read)", Manifest.permission.READ_SMS)
-        addRt("sms_s", "SMS (Send)", Manifest.permission.SEND_SMS)
-        addRt("sms_rcv", "SMS (Receive)", Manifest.permission.RECEIVE_SMS)
-        addRt("cal_r", "Calendar (Read)", Manifest.permission.READ_CALENDAR)
-        addRt("cal_w", "Calendar (Write)", Manifest.permission.WRITE_CALENDAR)
+        addRt("call_phone", "Direct Phone Call", Manifest.permission.CALL_PHONE)
+        addRt("phone_num", "Phone Numbers", Manifest.permission.READ_PHONE_NUMBERS)
+        addRt("answer_calls", "Answer Calls", Manifest.permission.ANSWER_PHONE_CALLS)
+        addRt("call_log_r", "Read Call Log", Manifest.permission.READ_CALL_LOG)
+        addRt("call_log_w", "Write Call Log", Manifest.permission.WRITE_CALL_LOG)
+        addRt("sms_r", "Read SMS", Manifest.permission.READ_SMS)
+        addRt("sms_s", "Send SMS", Manifest.permission.SEND_SMS)
+        addRt("sms_rx", "Receive SMS", Manifest.permission.RECEIVE_SMS)
+        addRt("cal_r", "Read Calendar", Manifest.permission.READ_CALENDAR)
+        addRt("cal_w", "Write Calendar", Manifest.permission.WRITE_CALENDAR)
+        addRt("sensors", "Body Sensors", Manifest.permission.BODY_SENSORS)
         if (sdk >= 33) {
+            addRt("sensors_bg", "Background Sensors", "android.permission.BODY_SENSORS_BACKGROUND")
             addRt("media_img", "Photos & Images", Manifest.permission.READ_MEDIA_IMAGES)
             addRt("media_vid", "Videos", Manifest.permission.READ_MEDIA_VIDEO)
             addRt("media_aud", "Music & Audio", Manifest.permission.READ_MEDIA_AUDIO)
-            addRt("nearby_wifi", "Nearby Wi-Fi Devices", Manifest.permission.NEARBY_WIFI_DEVICES)
+            addRt("nearby_wifi", "Nearby Wi-Fi", Manifest.permission.NEARBY_WIFI_DEVICES)
         } else {
-            addRt("ext_r", "Storage (Read)", Manifest.permission.READ_EXTERNAL_STORAGE)
-            addRt("ext_w", "Storage (Write)", Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            addRt("ext_r", "Read Storage", Manifest.permission.READ_EXTERNAL_STORAGE)
+            addRt("ext_w", "Write Storage", Manifest.permission.WRITE_EXTERNAL_STORAGE)
         }
         if (sdk >= 31) {
             addRt("bt_conn", "Bluetooth Connect", Manifest.permission.BLUETOOTH_CONNECT)
             addRt("bt_scan", "Bluetooth Scan", Manifest.permission.BLUETOOTH_SCAN)
             addRt("bt_adv", "Bluetooth Advertise", Manifest.permission.BLUETOOTH_ADVERTISE)
         }
-        addRt("sensors", "Body Sensors", Manifest.permission.BODY_SENSORS)
-        if (sdk >= 29) addRt("activity_rec", "Physical Activity", Manifest.permission.ACTIVITY_RECOGNITION)
-
         return out
     }
 
+    fun coreGranted(c: Context): Boolean = allItems(c).filter { it.core }.all { it.granted }
     fun allGranted(c: Context): Boolean = allItems(c).all { it.granted }
 
-    // Compatibility helpers used by HawkeyeCmdReceiver & HawkeyeUi
     fun coreItems(c: Context): List<Pair<String, Boolean>> =
-        allItems(c).filter { it.kind != Kind.RUNTIME }.map { it.title to it.granted }
+        allItems(c).filter { it.core }.map { it.title to it.granted }
 
     fun extraItems(c: Context): List<Pair<String, Boolean>> =
-        allItems(c).filter { it.kind == Kind.RUNTIME }.map { it.title to it.granted }
+        allItems(c).filter { !it.core }.map { it.title to it.granted }
 
     fun summary(c: Context): String {
         val all = allItems(c)
-        return "${all.count { it.granted }}/${all.size} permissions active"
+        val ok = all.count { it.granted }
+        return "$ok/${all.size} permissions granted"
     }
 }
 
 class PermGateActivity : Activity() {
+
     companion object {
         const val EXTRA_MANUAL_INSPECT = "manual_inspect"
-        private const val REQ_SHIZUKU = 104
-        private const val REQ_RUNTIME = 205
+        const val ACTION_MANUAL_INSPECT = "com.q.app.MANUAL_INSPECT"
     }
 
     private val handler = Handler(Looper.getMainLooper())
-    private lateinit var box: LinearLayout
+    private var dp = 1f
+    private var launched = false
     private var manualInspect = false
-    private var launchedMain = false
 
-    private val tick: Runnable = Runnable { checkAndRender() }
+    private lateinit var countBadge: TextView
+    private lateinit var subLine: TextView
+    private lateinit var progressBar: ProgressBar
+    private lateinit var rowsHost: LinearLayout
 
-    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
-        runOnUiThread { checkAndRender() }
-    }
-    private val binderDeadListener = Shizuku.OnBinderDeadListener {
-        runOnUiThread { checkAndRender() }
-    }
-    private val shizukuPermListener = Shizuku.OnRequestPermissionResultListener { _, grantResult ->
-        runOnUiThread {
-            if (grantResult == PackageManager.PERMISSION_GRANTED) {
-                Toast.makeText(this, "Shizuku GRANTED (UID 2000)", Toast.LENGTH_SHORT).show()
-            }
-            checkAndRender()
+    private val pollTick = object : Runnable {
+        override fun run() {
+            if (isFinishing || launched) return
+            checkAndRender(autoEnter = !manualInspect)
+            if (!launched) handler.postDelayed(this, 1200L)
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        manualInspect = intent?.getBooleanExtra(EXTRA_MANUAL_INSPECT, false) == true
-        ShizukuShell.ensureBinder(this)
+        dp = resources.displayMetrics.density
+        window.statusBarColor = Color.parseColor("#000432")
+        window.navigationBarColor = Color.parseColor("#000432")
 
-        runCatching {
-            Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
-            Shizuku.addBinderDeadListener(binderDeadListener)
-            Shizuku.addRequestPermissionResultListener(shizukuPermListener)
-        }
+        manualInspect = intent?.action == ACTION_MANUAL_INSPECT || intent?.getBooleanExtra(EXTRA_MANUAL_INSPECT, false) == true
 
-        // Fast skip: if all permissions are already granted and not manually inspecting, open Q directly
-        if (!manualInspect && QPerms.allGranted(this)) {
+        // Instant zero-flash launch into MainActivity when Core permissions are ready
+        if (!manualInspect && QPerms.coreGranted(this)) {
             openMainAndFinish()
             return
         }
 
-        window.statusBarColor = Color.parseColor("#000000")
-        box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(30, 42, 30, 64)
+        buildUi()
+        checkAndRender(autoEnter = !manualInspect)
+    }
+
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        if (intent?.action == ACTION_MANUAL_INSPECT || intent?.getBooleanExtra(EXTRA_MANUAL_INSPECT, false) == true) {
+            manualInspect = true
         }
-        setContentView(ScrollView(this).apply {
-            setBackgroundColor(Color.parseColor("#050811"))
-            addView(box)
-        })
+        checkAndRender(autoEnter = !manualInspect)
     }
 
     override fun onResume() {
         super.onResume()
-        ShizukuShell.ensureBinder(this)
-        checkAndRender()
+        if (launched) return
+        handler.removeCallbacks(pollTick)
+        checkAndRender(autoEnter = !manualInspect)
+        if (!launched) handler.postDelayed(pollTick, 1200L)
     }
 
     override fun onPause() {
         super.onPause()
-        handler.removeCallbacks(tick)
+        handler.removeCallbacks(pollTick)
     }
 
     override fun onDestroy() {
-        handler.removeCallbacks(tick)
-        runCatching {
-            Shizuku.removeBinderReceivedListener(binderReceivedListener)
-            Shizuku.removeBinderDeadListener(binderDeadListener)
-            Shizuku.removeRequestPermissionResultListener(shizukuPermListener)
-        }
+        handler.removeCallbacks(pollTick)
         super.onDestroy()
-    }
-
-    @Deprecated("Deprecated in Java")
-    override fun onBackPressed() {
-        if (QPerms.allGranted(this)) {
-            if (manualInspect) finish() else openMainAndFinish()
-        } else {
-            val left = QPerms.allItems(this).count { !it.granted }
-            Toast.makeText(this, "HARDCORE GATE LOCKED: $left permission(s) still missing", Toast.LENGTH_SHORT).show()
-        }
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        checkAndRender()
+        checkAndRender(autoEnter = !manualInspect)
     }
 
-    private fun openMainAndFinish() {
-        if (launchedMain) return
-        launchedMain = true
-        handler.removeCallbacks(tick)
-        startActivity(Intent(this, MainActivity::class.java).apply {
-            addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-        })
-        @Suppress("DEPRECATION")
-        overridePendingTransition(0, 0)
-        finish()
-    }
+    private fun px(v: Int): Int = (v * dp).toInt().coerceAtLeast(1)
 
-    private fun checkAndRender() {
-        if (isFinishing || launchedMain) return
-        val items = QPerms.allItems(this)
-        val granted = items.count { it.granted }
-        val total = items.size
-
-        if (!manualInspect && granted == total) {
-            openMainAndFinish()
-            return
+    private fun pillBg(fillHex: String, strokeHex: String, radiusDp: Float = 10f): GradientDrawable =
+        GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = radiusDp * dp
+            setColor(Color.parseColor(fillHex))
+            setStroke(px(1), Color.parseColor(strokeHex))
         }
 
-        handler.removeCallbacks(tick)
-        handler.postDelayed(tick, 1400L)
-        render(items, granted, total)
-    }
-
-    private fun label(t: String, hex: String, sp: Float, bold: Boolean = false) = TextView(this).apply {
-        text = t
-        setTextColor(Color.parseColor(hex))
-        textSize = sp
-        typeface = if (bold) Typeface.DEFAULT_BOLD else Typeface.MONOSPACE
-        setPadding(0, 6, 0, 6)
-    }
-
-    private fun actionBtn(text: String, strokeHex: String, onClick: () -> Unit) = Button(this).apply {
-        this.text = text
-        isAllCaps = false
-        setTextColor(Color.parseColor("#F8FAFC"))
-        textSize = 12f
-        background = GradientDrawable().apply {
-            setColor(Color.parseColor("#0D1322"))
-            cornerRadius = 14f
-            setStroke(2, Color.parseColor(strokeHex))
-        }
-        layoutParams = LinearLayout.LayoutParams(
-            LinearLayout.LayoutParams.MATCH_PARENT,
-            LinearLayout.LayoutParams.WRAP_CONTENT
-        ).apply { topMargin = 10 }
-        setOnClickListener { onClick() }
-    }
-
-    private fun render(items: List<QPerms.PermItem>, granted: Int, total: Int) {
-        val remaining = total - granted
-        box.removeAllViews()
-
-        box.addView(label(
-            if (remaining == 0) "Q PERMISSION GATE · ALL UNLOCKED" else "Q HARDCORE PERMISSION GATE · LOCKED",
-            if (remaining == 0) "#10B981" else "#FF2E5B",
-            17f,
-            bold = true
-        ))
-        box.addView(label(
-            "Granted: $granted / $total  ·  Remaining: $remaining\nApp stays locked until every single toggle below is ON.",
-            "#94A3B8",
-            11f
-        ))
-        box.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = total
-            progress = granted
-            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 24).apply {
-                topMargin = 8; bottomMargin = 12
-            }
-        })
-
-        if (remaining == 0) {
-            box.addView(actionBtn("ENTER Q NOW (ALL $total PERMISSIONS ACTIVE)", "#10B981") {
-                if (manualInspect) finish() else openMainAndFinish()
-            })
-        } else {
-            val missingRuntime = items.filter { it.kind == QPerms.Kind.RUNTIME && !it.granted && it.androidPerm != null }
-            if (missingRuntime.isNotEmpty()) {
-                box.addView(actionBtn("GRANT ALL MISSING RUNTIME (${missingRuntime.size})", "#00F5D4") {
-                    val fg = missingRuntime.mapNotNull { it.androidPerm }
-                        .filter { it != Manifest.permission.ACCESS_BACKGROUND_LOCATION }
-                    val req = if (fg.isNotEmpty()) fg else missingRuntime.mapNotNull { it.androidPerm }
-                    requestPermissions(req.toTypedArray(), REQ_RUNTIME)
-                })
-            }
-
-            if (ShizukuShell.isReady()) {
-                box.addView(actionBtn("⚡ AUTO-GRANT ALL REMAINING VIA SHIZUKU (NO PC)", "#A855F7") {
-                    Toast.makeText(this, "Granting via Shizuku UID 2000...", Toast.LENGTH_SHORT).show()
-                    Thread {
-                        val (ok, msg) = ShizukuShell.grantAllOnDevice(packageName)
-                        runOnUiThread {
-                            Toast.makeText(this, if (ok) "Shizuku grant sweep complete" else msg, Toast.LENGTH_LONG).show()
-                            checkAndRender()
-                        }
-                    }.start()
-                })
-            } else {
-                box.addView(actionBtn("AUTHORIZE / OPEN SHIZUKU", "#A855F7") { triggerItem(items.first { it.id == "shizuku" }) })
-            }
+    private fun buildUi() {
+        val root = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#000432"))
+            fitsSystemWindows = true
+            setPadding(px(16), px(18), px(16), px(14))
         }
 
-        val groups = listOf(
-            "1. SPECIAL & DEEP SYSTEM ACCESS" to items.filter { it.kind == QPerms.Kind.SPECIAL },
-            "2. ADB / SHIZUKU PRIVILEGED" to items.filter { it.kind == QPerms.Kind.ADB_PRIV },
-            "3. ALL RUNTIME PERMISSIONS" to items.filter { it.kind == QPerms.Kind.RUNTIME }
-        )
-
-        groups.forEach { (heading, list) ->
-            val okCnt = list.count { it.granted }
-            box.addView(label("\n$heading ($okCnt/${list.size})", "#00F5D4", 12f, bold = true))
-            // Show missing items first inside each section for rapid toggling
-            list.sortedBy { it.granted }.forEach { item ->
-                box.addView(makePermRow(item))
-            }
-        }
-    }
-
-    private fun makePermRow(item: QPerms.PermItem): LinearLayout {
-        val row = LinearLayout(this).apply {
+        val headRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(18, 14, 18, 14)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#0B1120"))
-                cornerRadius = 12f
-                setStroke(2, Color.parseColor(if (item.granted) "#10B981" else "#334155"))
-            }
+        }
+        val titleTv = TextView(this).apply {
+            text = "Q · PERMISSIONS"
+            textSize = 18f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#EEF4FF"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        countBadge = TextView(this).apply {
+            text = "0 / 0"
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#000432"))
+            background = pillBg("#00FF85", "#00FF85", 99f)
+            setPadding(px(10), px(4), px(10), px(4))
+        }
+        headRow.addView(titleTv)
+        headRow.addView(countBadge)
+        root.addView(headRow)
+
+        subLine = TextView(this).apply {
+            text = "Checking system & ADB privileges..."
+            textSize = 11f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#93A6C8"))
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = 8 }
+            ).apply { topMargin = px(6) }
         }
+        root.addView(subLine)
 
-        val left = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
+        progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                px(8)
+            ).apply { topMargin = px(10); bottomMargin = px(12) }
+        }
+        root.addView(progressBar)
+
+        val actRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = px(12) }
+        }
+        actRow.addView(actionBtn("⚡ SHIZUKU GRANT", "#00F5D4", "#000432") {
+            runShizukuAutoGrant()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.2f).apply {
+                marginEnd = px(6)
+            }
+        })
+        actRow.addView(actionBtn("RUNTIME", "#0B1045", "#EEF4FF", "#38BDF8") {
+            requestMissingRuntimePerms()
+        }.apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.9f).apply {
+                marginEnd = px(6)
+            }
+        })
+        actRow.addView(actionBtn("ENTER Q →", "#00FF85", "#000432") {
+            openMainAndFinish()
+        }.apply {
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        left.addView(TextView(this).apply {
-            text = (if (item.granted) "[OK] " else "[  ] ") + item.title
-            setTextColor(Color.parseColor(if (item.granted) "#10B981" else "#F8FAFC"))
-            textSize = 12.5f
-            typeface = Typeface.DEFAULT_BOLD
         })
-        left.addView(TextView(this).apply {
-            text = item.detail
-            setTextColor(Color.parseColor("#94A3B8"))
-            textSize = 10.5f
-            typeface = Typeface.MONOSPACE
-        })
+        root.addView(actRow)
 
-        val sw = Switch(this).apply {
-            isChecked = item.granted
-            setOnClickListener {
-                // Keep visual state synced to real OS state until actually granted
-                isChecked = item.granted
-                if (!item.granted) {
-                    triggerItem(item)
-                } else {
-                    Toast.makeText(this@PermGateActivity, "${item.title} is already ON", Toast.LENGTH_SHORT).show()
-                }
+        val scroll = ScrollView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        rowsHost = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        scroll.addView(rowsHost)
+        root.addView(scroll)
+
+        setContentView(root)
+    }
+
+    private fun actionBtn(
+        label: String,
+        fillHex: String,
+        textHex: String,
+        strokeHex: String = fillHex,
+        onClick: () -> Unit
+    ): TextView = TextView(this).apply {
+        text = label
+        textSize = 10f
+        typeface = Typeface.MONOSPACE
+        setTypeface(typeface, Typeface.BOLD)
+        setTextColor(Color.parseColor(textHex))
+        background = pillBg(fillHex, strokeHex, 8f)
+        gravity = Gravity.CENTER
+        setPadding(px(8), px(10), px(8), px(10))
+        setOnClickListener { onClick() }
+    }
+
+    private fun checkAndRender(autoEnter: Boolean) {
+        val items = QPerms.allItems(this)
+        val coreItems = items.filter { it.core }
+        val coreMissing = coreItems.filter { !it.granted }
+        val grantedTotal = items.count { it.granted }
+
+        if (autoEnter && coreMissing.isEmpty()) {
+            openMainAndFinish()
+            return
+        }
+        if (!::rowsHost.isInitialized) return
+
+        countBadge.text = "$grantedTotal / ${items.size}"
+        countBadge.background = pillBg(
+            if (coreMissing.isEmpty()) "#00FF85" else "#FFD166",
+            if (coreMissing.isEmpty()) "#00FF85" else "#FFD166",
+            99f
+        )
+        progressBar.max = items.size
+        progressBar.progress = grantedTotal
+        subLine.text = if (coreMissing.isEmpty()) {
+            "All core permissions granted."
+        } else {
+            "${coreMissing.size} core item(s) missing — tap a row to fix or run adb_grant_all.ps1"
+        }
+
+        rowsHost.removeAllViews()
+
+        val groups = listOf(
+            "CORE REQUIRED (${coreItems.count { it.granted }}/${coreItems.size})" to coreItems.sortedBy { it.granted },
+            "ADB PRIVILEGED & SUPERPOWERS" to items.filter { !it.core && it.kind != QPerms.Kind.RUNTIME }.sortedBy { it.granted },
+            "HARDWARE & RUNTIME" to items.filter { !it.core && it.kind == QPerms.Kind.RUNTIME }.sortedBy { it.granted }
+        )
+
+        for ((header, list) in groups) {
+            if (list.isEmpty()) continue
+            rowsHost.addView(TextView(this).apply {
+                text = header
+                textSize = 10f
+                typeface = Typeface.MONOSPACE
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.parseColor("#38BDF8"))
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply { topMargin = px(8); bottomMargin = px(5) }
+            })
+
+            for (item in list) {
+                rowsHost.addView(buildPermRow(item))
             }
         }
+    }
 
-        row.addView(left)
-        row.addView(sw)
-        row.setOnClickListener { if (!item.granted) triggerItem(item) }
+    private fun buildPermRow(item: QPerms.PermItem): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = pillBg(
+                if (item.granted) "#07143A" else "#160D2E",
+                if (item.granted) "#14355E" else if (item.core) "#FF3D5A" else "#3B2866",
+                8f
+            )
+            setPadding(px(12), px(9), px(12), px(9))
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = px(5) }
+        }
+
+        val dot = TextView(this).apply {
+            text = if (item.granted) "✓" else "✕"
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor(if (item.granted) "#00FF85" else if (item.core) "#FF3D5A" else "#FFD166"))
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(px(22), LinearLayout.LayoutParams.WRAP_CONTENT)
+        }
+        row.addView(dot)
+
+        val textCol = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = px(6)
+            }
+        }
+        textCol.addView(TextView(this).apply {
+            text = item.title
+            textSize = 11.5f
+            typeface = Typeface.MONOSPACE
+            setTypeface(typeface, Typeface.BOLD)
+            setTextColor(Color.parseColor("#EEF4FF"))
+        })
+        textCol.addView(TextView(this).apply {
+            text = item.detail
+            textSize = 9.5f
+            typeface = Typeface.MONOSPACE
+            setTextColor(Color.parseColor("#93A6C8"))
+        })
+        row.addView(textCol)
+
+        if (!item.granted) {
+            val tag = TextView(this).apply {
+                text = if (item.kind == QPerms.Kind.ADB_PRIV) "ADB" else "FIX"
+                textSize = 9.5f
+                typeface = Typeface.MONOSPACE
+                setTypeface(typeface, Typeface.BOLD)
+                setTextColor(Color.parseColor("#000432"))
+                background = pillBg(
+                    if (item.core) "#FF3D5A" else "#FFD166",
+                    if (item.core) "#FF3D5A" else "#FFD166",
+                    6f
+                )
+                setPadding(px(8), px(4), px(8), px(4))
+            }
+            row.addView(tag)
+            row.setOnClickListener { fixItem(item) }
+        }
         return row
     }
 
-    private fun openAppSettings() {
-        runCatching {
-            startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:$packageName")))
-        }
-    }
-
-    private fun triggerItem(item: QPerms.PermItem) {
+    private fun fixItem(item: QPerms.PermItem) {
         when (item.id) {
-            "shizuku" -> {
-                ShizukuShell.ensureBinder(this)
-                if (ShizukuShell.ping()) {
-                    runCatching { Shizuku.requestPermission(REQ_SHIZUKU) }
-                        .onFailure { Toast.makeText(this, "Shizuku request error: ${it.message}", Toast.LENGTH_LONG).show() }
-                } else {
-                    val launch = packageManager.getLaunchIntentForPackage(ShizukuShell.SHIZUKU_PKG)
-                    if (launch != null) {
-                        Toast.makeText(this, "Start Shizuku service, then return to Q", Toast.LENGTH_LONG).show()
-                        startActivity(launch)
-                    } else {
-                        Toast.makeText(this, "Install Shizuku app first", Toast.LENGTH_LONG).show()
-                    }
-                }
-            }
-            "a11y" -> runCatching { startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)) }
-            "overlay" -> runCatching { startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName"))) }
-            "battery" -> runCatching { startActivity(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName"))) }
-            "usage" -> runCatching { startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS)) }
-            "notif_listener" -> runCatching { startActivity(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS)) }
+            "a11y" -> openSafe(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+            "overlay" -> openSafe(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:$packageName")))
+            "battery" -> openSafe(Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS, Uri.parse("package:$packageName")))
             "all_files" -> {
                 if (Build.VERSION.SDK_INT >= 30) {
-                    runCatching { startActivity(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName"))) }
-                        .onFailure { runCatching { startActivity(Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)) } }
+                    openSafe(Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION, Uri.parse("package:$packageName")))
                 }
             }
-            "write_settings" -> runCatching { startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName"))) }
-            "install_pkgs" -> runCatching { startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName"))) }
-            "dnd" -> runCatching { startActivity(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS)) }
-            "admin" -> runCatching {
-                startActivity(Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
-                    putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, ComponentName(this@PermGateActivity, QAdmin::class.java))
-                    putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION, "Personal Q full-access admin privilege")
-                })
-            }
+            "usage" -> openSafe(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
+            "notif_listener" -> openSafe(Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS))
+            "write_settings" -> openSafe(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")))
+            "install_apk" -> openSafe(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
             "exact_alarm" -> {
                 if (Build.VERSION.SDK_INT >= 31) {
-                    runCatching { startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName"))) }
+                    openSafe(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")))
+                }
+            }
+            "dnd" -> openSafe(Intent(Settings.ACTION_NOTIFICATION_POLICY_ACCESS_SETTINGS))
+            "admin" -> openSafe(Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN).apply {
+                putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, ComponentName(this@PermGateActivity, QAdmin::class.java))
+            })
+            "shizuku" -> {
+                if (ShizukuShell.ping()) {
+                    runCatching { Shizuku.requestPermission(105) }
+                } else {
+                    val launch = packageManager.getLaunchIntentForPackage("moe.shizuku.privileged.api")
+                    if (launch != null) openSafe(launch)
+                    else Toast.makeText(this, "Run scripts/adb_grant_all.ps1 over USB", Toast.LENGTH_SHORT).show()
                 }
             }
             else -> {
-                val perm = item.androidPerm ?: return
-                if (item.kind == QPerms.Kind.ADB_PRIV) {
-                    if (ShizukuShell.isReady()) {
-                        Thread {
-                            val (ok, out) = ShizukuShell.runOutput("pm grant $packageName $perm")
-                            runOnUiThread {
-                                Toast.makeText(this, if (ok) "Granted $perm via Shizuku" else "Grant failed: $out", Toast.LENGTH_LONG).show()
-                                checkAndRender()
-                            }
-                        }.start()
-                    } else {
-                        Toast.makeText(this, "Grant Shizuku first (or run adb_grant_hawkeye.sh over USB)", Toast.LENGTH_LONG).show()
-                    }
+                if (item.kind == QPerms.Kind.RUNTIME && item.androidPerm != null) {
+                    requestPermissions(arrayOf(item.androidPerm), 201)
                 } else {
-                    if (perm == Manifest.permission.ACCESS_BACKGROUND_LOCATION &&
-                        checkSelfPermission(Manifest.permission.ACCESS_FINE_LOCATION) != PackageManager.PERMISSION_GRANTED
-                    ) {
-                        requestPermissions(arrayOf(Manifest.permission.ACCESS_FINE_LOCATION, Manifest.permission.ACCESS_COARSE_LOCATION), REQ_RUNTIME)
-                    } else {
-                        requestPermissions(arrayOf(perm), REQ_RUNTIME)
-                        // If Android permanently suppressed the dialog, offer App Info
-                        handler.postDelayed({
-                            if (!isFinishing && checkSelfPermission(perm) != PackageManager.PERMISSION_GRANTED && !shouldShowRequestPermissionRationale(perm)) {
-                                Toast.makeText(this, "If dialog didn't open, enable in App Settings -> Permissions", Toast.LENGTH_SHORT).show()
-                                openAppSettings()
-                            }
-                        }, 600L)
-                    }
+                    runShizukuAutoGrant()
                 }
             }
         }
+    }
+
+    private fun requestMissingRuntimePerms() {
+        val missing = QPerms.allItems(this)
+            .filter { !it.granted && it.kind == QPerms.Kind.RUNTIME && it.androidPerm != null }
+            .mapNotNull { it.androidPerm }
+            .distinct()
+        if (missing.isEmpty()) {
+            Toast.makeText(this, "All runtime permissions already granted", Toast.LENGTH_SHORT).show()
+            return
+        }
+        requestPermissions(missing.toTypedArray(), 202)
+    }
+
+    private fun runShizukuAutoGrant() {
+        if (!ShizukuShell.isReady()) {
+            if (ShizukuShell.ping()) {
+                runCatching { Shizuku.requestPermission(106) }
+                Toast.makeText(this, "Approve Shizuku permission popup, then tap again", Toast.LENGTH_SHORT).show()
+            } else {
+                Toast.makeText(this, "Shizuku offline — run scripts/adb_grant_all.ps1 via USB", Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        Toast.makeText(this, "Granting all permissions via Shizuku...", Toast.LENGTH_SHORT).show()
+        Thread {
+            val (ok, msg) = ShizukuShell.grantAllOnDevice(packageName)
+            runOnUiThread {
+                Toast.makeText(this, if (ok) "Shizuku grant complete" else "Shizuku: ${msg.take(60)}", Toast.LENGTH_SHORT).show()
+                checkAndRender(autoEnter = !manualInspect)
+            }
+        }.start()
+    }
+
+    private fun openSafe(intent: Intent) {
+        runCatching { startActivity(intent) }.onFailure {
+            Toast.makeText(this, "Cannot open settings screen", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private fun openMainAndFinish() {
+        if (launched) return
+        launched = true
+        handler.removeCallbacks(pollTick)
+        startActivity(Intent(this, MainActivity::class.java))
+        finish()
     }
 }

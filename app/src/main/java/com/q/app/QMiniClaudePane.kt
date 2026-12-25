@@ -90,7 +90,6 @@ class QMiniClaudePane(
     private val btnReload: TextView
     private val btnExtract: TextView
     private val btnBotToggle: TextView
-    private val btnBarMic: TextView
     private val bottomBar: LinearLayout
 
     val rootView: LinearLayout
@@ -147,28 +146,13 @@ class QMiniClaudePane(
 
         btnBotToggle = TextView(activity).apply {
             text = ""
-            contentDescription = "Switch to Trading Bot"
+            contentDescription = "Switch to Multi-Repo Main Page"
             gravity = Gravity.CENTER
             background = buildDockBotDrawable()
             layoutParams = LinearLayout.LayoutParams(zpx(30), zpx(30)).apply {
                 marginStart = zpx(4)
             }
             setOnClickListener { setPaneVisible(false) }
-            setOnLongClickListener {
-                onOpenMenu()
-                true
-            }
-        }
-
-        btnBarMic = TextView(activity).apply {
-            text = ""
-            contentDescription = "Mic Off"
-            gravity = Gravity.CENTER
-            background = buildDockMicDrawable(false)
-            layoutParams = LinearLayout.LayoutParams(zpx(30), zpx(30)).apply {
-                marginStart = zpx(5)
-            }
-            setOnClickListener { onToggleMic() }
             setOnLongClickListener {
                 onOpenMenu()
                 true
@@ -191,7 +175,6 @@ class QMiniClaudePane(
             addView(btnReload)
             addView(btnExtract)
             addView(btnBotToggle)
-            addView(btnBarMic)
         }
 
         rootView = LinearLayout(activity).apply {
@@ -215,10 +198,7 @@ class QMiniClaudePane(
     private fun barScale(): Float = (aiZoomPct / 100f).coerceIn(0.65f, 1.55f)
     private fun zpx(v: Int): Int = (v * dp * barScale()).roundToInt().coerceAtLeast(1)
 
-    fun setMicActive(active: Boolean) {
-        btnBarMic.contentDescription = if (active) "Mic On" else "Mic Off"
-        btnBarMic.background = buildDockMicDrawable(active)
-    }
+    fun setMicActive(@Suppress("UNUSED_PARAMETER") active: Boolean) { }
 
     private fun applyBottomBarZoom() {
         val s = barScale()
@@ -254,12 +234,6 @@ class QMiniClaudePane(
             lp.height = btnSz
             lp.marginStart = zpx(4)
             btnBotToggle.layoutParams = lp
-        }
-        (btnBarMic.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-            lp.width = btnSz
-            lp.height = btnSz
-            lp.marginStart = zpx(5)
-            btnBarMic.layoutParams = lp
         }
         renderGrid()
     }

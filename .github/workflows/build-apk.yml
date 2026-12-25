@@ -56,7 +56,7 @@ jobs:
 
       - name: Build signed release APK
         run: |
-          VER_CODE=$((100 + GITHUB_RUN_NUMBER))
+          VER_CODE=$((300 + GITHUB_RUN_NUMBER))
           VER_NAME="1.0.${GITHUB_RUN_NUMBER}"
           echo "VER_CODE=${VER_CODE}" >> "$GITHUB_ENV"
           echo "VER_NAME=${VER_NAME}" >> "$GITHUB_ENV"

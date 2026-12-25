@@ -98,7 +98,13 @@ class MainActivity : Activity() {
     private lateinit var ideBarGroup: LinearLayout
     private lateinit var repoTabsRow: LinearLayout
     private lateinit var globalAiBtn: TextView
+    private lateinit var fomoJumpBtn: TextView
+    private lateinit var ideReposRow: android.widget.HorizontalScrollView
+    private lateinit var bottomControlsRow: LinearLayout
+    private lateinit var repoEndDivider: View
+    private lateinit var eyeBtn: TextView
     private lateinit var globalMicBtn: TextView
+    private var lastGlobalBarW = 0
     private var dp = 1f
     private var topZoomPct = 100
 
@@ -120,12 +126,27 @@ class MainActivity : Activity() {
     private lateinit var flashBox: LinearLayout
     private lateinit var flashTitle: TextView
     private lateinit var flashSub: TextView
+    private var pausedTheme: Int? = null
+
+    private fun themeSignature(): Int = with(com.q.app.projectq.QHotTheme) {
+        listOf(bg, surface, rowAlt, accent, green, offBg, warn, danger, textPri, textSec, cardStroke,
+            orbAccent, orbCoreLight, orbCoreMid, orbCoreDeep, orbHalo).hashCode()
+    }
+
+    private val hotThemeListener: (Boolean) -> Unit = { layoutChanged ->
+        runOnUiThread {
+            if (layoutChanged && !isFinishing && !isDestroyed) {
+                window.decorView.post { recreate() }
+            }
+        }
+    }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     @Suppress("DEPRECATION")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         QKey.load(applicationContext)
+        com.q.app.projectq.QHotTheme.init(applicationContext)
         dp = resources.displayMetrics.density
 
         window.statusBarColor = Color.parseColor("#000000")
@@ -144,7 +165,7 @@ class MainActivity : Activity() {
         }
 
         val root = FrameLayout(this).apply {
-            setBackgroundColor(Color.parseColor("#000432"))
+            setBackgroundColor(com.q.app.projectq.QHotTheme.bg)
             fitsSystemWindows = true
         }
 
@@ -193,7 +214,17 @@ class MainActivity : Activity() {
                 syncGlobalBarState()
             },
             onToggleMic = { toggleGeminiVoice() },
-            onOpenMenu = { showQuickMenuDialog() }
+            onOpenMenu = { showQuickMenuDialog() },
+            initialZoomPct = topZoomPct,
+            onZoomChanged = { pct, persist, notifyResize ->
+                applyReflowZoom(pct, persist = persist, notifyResize = notifyResize, syncAi = false)
+                flash(
+                    "ZOOM $pct%",
+                    if (persist) (if (pct == 100) "Default fit" else "Synced Main + AI") else "",
+                    "cyan",
+                    durationMs = if (persist) 800L else 500L
+                )
+            }
         )
         stageBox.addView(claudePane.rootView)
 
@@ -364,6 +395,14 @@ class MainActivity : Activity() {
                                 renderRepoTabs()
                             }
                         }
+                        "ota_kick" -> com.q.app.projectq.QAutoUpdater.kickNow(applicationContext)
+                        "ota_status" -> {
+                            val (vc, vn) = com.q.app.projectq.QAutoUpdater.getInstalledVersion(applicationContext)
+                            android.util.Log.i(
+                                "Q_OTA_STATE",
+                                "verCode=$vc|verName=$vn|shizuku=${com.q.app.fastvoice.ShizukuShell.isReady()}|themeBg=${com.q.app.projectq.QHotTheme.bgHex()}|uiRules=${com.q.app.projectq.QHotUi.activeRuleCount()}"
+                            )
+                        }
                         "dump_state" -> {
                             val names = cachedRepoList.joinToString(",") { it.name }
                             android.util.Log.i(
@@ -383,6 +422,12 @@ class MainActivity : Activity() {
             registerReceiver(rx, filter)
         }
 
+        com.q.app.projectq.QHotUi.attach(this)
+        com.q.app.projectq.QAutoUpdater.start(applicationContext)
+        if (intent?.getBooleanExtra("ota_reopened", false) == true) {
+            com.q.app.projectq.QAutoUpdater.notifyReopened(applicationContext)
+        }
+
         // Defer loading IDE WebView until IDE mode is selected so NORMAL mode launches bare-metal
         if (isIdeMode) {
             topWebLoaded = true
@@ -395,7 +440,7 @@ class MainActivity : Activity() {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#000432"))
+            setBackgroundColor(com.q.app.projectq.QHotTheme.bg)
             setPadding(px(20), px(28), px(20), px(20))
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
@@ -523,19 +568,235 @@ class MainActivity : Activity() {
         return box
     }
 
+    private data class GlobalBarMetrics(
+        val rowH: Int,
+        val padV: Int,
+        val gap: Int,
+        val divH: Int,
+        val repoBtnW: Int,
+        val ctrlBtnW: Int,
+        val normalBtnW: Int,
+        val scale: Float
+    )
+
+    private fun computeGlobalBarMetrics(repoCount: Int = 0): GlobalBarMetrics {
+        val screenW = if (::globalBar.isInitialized && globalBar.width > 0) {
+            globalBar.width
+        } else {
+            resources.displayMetrics.widthPixels
+        }.coerceAtLeast(px(300))
+        val s = (topZoomPct / 100f).coerceIn(0.65f, 1.50f)
+        val rowH = (34f * dp * s).toInt().coerceIn(px(24), px(48))
+        val padV = (2f * dp * s).toInt().coerceAtLeast(1)
+        val gap = (2f * dp * s).toInt().coerceAtLeast(1)
+        val divH = (2f * dp * s).toInt().coerceIn(px(1), px(3))
+
+        val availW = (screenW - gap * 2).coerceAtLeast(px(240))
+        // Row 2: 4 equal non-repo control buttons spanning the full screen width
+        val ctrlBtnW = ((availW - gap * 3) / 4).coerceAtLeast(px(36))
+        val normalBtnW = (ctrlBtnW * 0.52f).toInt().coerceIn(px(46), px(110))
+
+        // Row 1: all visible repo buttons equal width across the full screen (scroll fallback only if >14 repos)
+        val count = when {
+            repoCount > 0 -> repoCount
+            ::repoTabsRow.isInitialized && repoTabsRow.childCount > 0 -> {
+                var c = 0
+                for (i in 0 until repoTabsRow.childCount) {
+                    if (repoTabsRow.getChildAt(i).tag == "repo_tab") c++
+                }
+                c.coerceAtLeast(1)
+            }
+            cachedRepoList.isNotEmpty() -> cachedRepoList.size
+            else -> 1
+        }
+        val minRepoW = px(28)
+        val repoBtnW = ((availW - gap * (count - 1)) / count).coerceAtLeast(minRepoW)
+        return GlobalBarMetrics(rowH, padV, gap, divH, repoBtnW, ctrlBtnW, normalBtnW, s)
+    }
+
+    private fun styleUniformBarTextBtn(tv: TextView, m: GlobalBarMetrics) {
+        tv.isSingleLine = true
+        tv.maxLines = 1
+        tv.ellipsize = TextUtils.TruncateAt.END
+        tv.gravity = Gravity.CENTER
+        tv.setPadding(px(2), 0, px(2), 0)
+        val maxSp = (10f * m.scale).toInt().coerceIn(7, 13)
+        if (Build.VERSION.SDK_INT >= 26) {
+            tv.setAutoSizeTextTypeUniformWithConfiguration(
+                6,
+                maxSp.coerceAtLeast(7),
+                1,
+                android.util.TypedValue.COMPLEX_UNIT_SP
+            )
+        } else {
+            tv.textSize = (9.5f * m.scale).coerceIn(7f, 12f)
+        }
+    }
+
+    private fun applyGlobalBarZoom() {
+        if (!::globalBar.isInitialized) return
+        val m = computeGlobalBarMetrics()
+
+        // Row 1 (Top): Repos row
+        if (::ideReposRow.isInitialized) {
+            ideReposRow.setPadding(0, m.padV, 0, m.padV)
+            (ideReposRow.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.height = m.rowH + m.padV * 2
+                ideReposRow.layoutParams = lp
+            }
+        }
+        if (::repoTabsRow.isInitialized) {
+            repoTabsRow.setPadding(m.gap, 0, m.gap, 0)
+            var tabCount = 0
+            for (i in 0 until repoTabsRow.childCount) {
+                if (repoTabsRow.getChildAt(i).tag == "repo_tab") tabCount++
+            }
+            var seen = 0
+            for (i in 0 until repoTabsRow.childCount) {
+                val child = repoTabsRow.getChildAt(i) as? TextView ?: continue
+                if (child.tag == "repo_tab") {
+                    seen++
+                    styleUniformBarTextBtn(child, m)
+                    (child.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                        lp.width = m.repoBtnW
+                        lp.height = m.rowH
+                        lp.marginEnd = if (seen == tabCount) 0 else m.gap
+                        child.layoutParams = lp
+                    }
+                }
+            }
+        }
+
+        // Divider between Row 1 (repos) and Row 2 (controls)
+        if (::repoEndDivider.isInitialized) {
+            (repoEndDivider.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.width = LinearLayout.LayoutParams.MATCH_PARENT
+                lp.height = m.divH
+                repoEndDivider.layoutParams = lp
+            }
+        }
+
+        // Row 2 (Bottom): Non-repo controls row
+        if (::bottomControlsRow.isInitialized) {
+            bottomControlsRow.setPadding(m.gap, m.padV, m.gap, m.padV)
+            (bottomControlsRow.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.height = m.rowH + m.padV * 2
+                bottomControlsRow.layoutParams = lp
+            }
+        }
+
+        if (::normalBarTicker.isInitialized) {
+            normalBarTicker.textSize = (10f * m.scale).coerceIn(8f, 13f)
+        }
+
+        val iconSp = (13f * m.scale).coerceIn(9f, 18f)
+        if (::eyeBtn.isInitialized) {
+            eyeBtn.textSize = iconSp
+            eyeBtn.setPadding(0, 0, 0, 0)
+            (eyeBtn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.width = m.ctrlBtnW
+                lp.height = m.rowH
+                lp.marginStart = 0
+                eyeBtn.layoutParams = lp
+            }
+        }
+        if (::globalAiBtn.isInitialized) {
+            styleUniformBarTextBtn(globalAiBtn, m)
+            (globalAiBtn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.width = m.ctrlBtnW
+                lp.height = m.rowH
+                lp.marginStart = m.gap
+                globalAiBtn.layoutParams = lp
+            }
+        }
+        if (::globalMicBtn.isInitialized) {
+            globalMicBtn.textSize = iconSp
+            globalMicBtn.setPadding(0, 0, 0, 0)
+            (globalMicBtn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.width = m.ctrlBtnW
+                lp.height = m.rowH
+                lp.marginStart = m.gap
+                globalMicBtn.layoutParams = lp
+            }
+        }
+        if (::btnModeToggle.isInitialized) {
+            styleUniformBarTextBtn(btnModeToggle, m)
+            (btnModeToggle.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.width = if (isIdeMode) m.ctrlBtnW else m.normalBtnW
+                lp.height = m.rowH
+                lp.marginStart = m.gap
+                btnModeToggle.layoutParams = lp
+            }
+        }
+        if (::fomoJumpBtn.isInitialized) {
+            styleUniformBarTextBtn(fomoJumpBtn, m)
+            (fomoJumpBtn.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                lp.width = m.normalBtnW
+                lp.height = m.rowH
+                lp.marginStart = m.gap
+                fomoJumpBtn.layoutParams = lp
+            }
+        }
+    }
+
     private fun buildGlobalControlBar(): LinearLayout {
+        val m = computeGlobalBarMetrics()
         val bar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(Color.parseColor("#000432"))
-            setPadding(0, px(2), px(2), px(2))
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(com.q.app.projectq.QHotTheme.bg)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
-                px(42)
+                LinearLayout.LayoutParams.WRAP_CONTENT
             )
         }
 
-        // NORMAL mode strip: live FastVoice status + FOMO jump button
+        // ROW 1 (ABOVE): All repo buttons full-width, uniform size (shown in IDE mode)
+        ideReposRow = android.widget.HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            isFillViewport = true
+            visibility = View.GONE
+            setPadding(0, m.padV, 0, m.padV)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                m.rowH + m.padV * 2
+            )
+        }
+        repoTabsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(m.gap, 0, m.gap, 0)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        }
+        ideReposRow.addView(repoTabsRow)
+        bar.addView(ideReposRow)
+
+        // Clear horizontal boundary between Row 1 (repos) and Row 2 (global controls)
+        repoEndDivider = View(this).apply {
+            contentDescription = "Repos Row Divider"
+            visibility = View.GONE
+            setBackgroundColor(com.q.app.projectq.QHotTheme.accent)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                m.divH
+            )
+        }
+        bar.addView(repoEndDivider)
+
+        // ROW 2 (BELOW): All non-repo global controls, uniform size
+        bottomControlsRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL or Gravity.CENTER_HORIZONTAL
+            setPadding(m.gap, m.padV, m.gap, m.padV)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                m.rowH + m.padV * 2
+            )
+        }
+
+        // NORMAL mode strip inside Row 2: live FastVoice status + FOMO jump button
         normalBarGroup = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -543,90 +804,52 @@ class MainActivity : Activity() {
         }
         normalBarTicker = TextView(this).apply {
             text = "\u26A1 Bare-Metal Voice Ready"
-            textSize = 10f
+            textSize = (10f * m.scale).coerceIn(8f, 13f)
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.parseColor("#EEF4FF"))
             isSingleLine = true
             ellipsize = TextUtils.TruncateAt.END
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(px(8), 0, px(6), 0)
+            setPadding(px(6), 0, px(6), 0)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
             setOnClickListener { startActivity(Intent(this@MainActivity, FomoActivity::class.java)) }
         }
-        val fomoJumpBtn = TextView(this).apply {
+        fomoJumpBtn = TextView(this).apply {
             text = "FOMO"
-            textSize = 10f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
             setTextColor(Color.parseColor("#000432"))
             setBackgroundColor(Color.parseColor("#FFD166"))
-            gravity = Gravity.CENTER
-            setPadding(px(10), 0, px(10), 0)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
-            ).apply { marginStart = px(2) }
+            layoutParams = LinearLayout.LayoutParams(m.normalBtnW, m.rowH).apply { marginStart = m.gap }
             setOnClickListener { startActivity(Intent(this@MainActivity, FomoActivity::class.java)) }
         }
+        styleUniformBarTextBtn(fomoJumpBtn, m)
         normalBarGroup.addView(normalBarTicker)
         normalBarGroup.addView(fomoJumpBtn)
-        bar.addView(normalBarGroup)
+        bottomControlsRow.addView(normalBarGroup)
 
-        // IDE mode strip: [Repos flush left] | [EYE] [AI/MAIN] [GLOBAL MIC]
+        // IDE mode non-repo controls inside Row 2: [EYE] [AI/MAIN] [GLOBAL MIC] (+ [NORM] right next to it)
         ideBarGroup = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-        }
-
-        val repoScroll = android.widget.HorizontalScrollView(this).apply {
-            isHorizontalScrollBarEnabled = false
-            setPadding(0, 0, 0, 0)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1f)
-        }
-        repoTabsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, 0, 0, 0)
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
-            )
-        }
-        repoScroll.addView(repoTabsRow)
-        ideBarGroup.addView(repoScroll)
-
-        // Clear end-of-repos boundary marker before global controls
-        val repoEndDivider = View(this).apply {
-            contentDescription = "Repos End Divider"
-            background = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                cornerRadius = 2f * dp
-                setColor(Color.parseColor("#00F5D4"))
-            }
-            layoutParams = LinearLayout.LayoutParams(px(3), LinearLayout.LayoutParams.MATCH_PARENT).apply {
-                marginStart = px(3)
-                marginEnd = px(4)
-                topMargin = px(4)
-                bottomMargin = px(4)
-            }
-        }
-        ideBarGroup.addView(repoEndDivider)
-
-        val eyeBtn = TextView(this).apply {
-            text = "\uD83D\uDC41"
-            contentDescription = "Hide or Unhide Repos"
-            textSize = 13f
-            gravity = Gravity.CENTER
-            setTextColor(Color.parseColor("#000432"))
-            setBackgroundColor(Color.parseColor("#FFD166"))
-            setPadding(px(8), 0, px(8), 0)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.MATCH_PARENT
             )
+        }
+
+        val iconSp = (13f * m.scale).coerceIn(9f, 18f)
+        eyeBtn = TextView(this).apply {
+            text = "\uD83D\uDC41"
+            contentDescription = "Hide or Unhide Repos"
+            textSize = iconSp
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#000432"))
+            setBackgroundColor(Color.parseColor("#FFD166"))
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(m.ctrlBtnW, m.rowH)
             setOnClickListener { showRepoVisibilityDialog() }
             setOnLongClickListener {
                 PatchOrchestrator.showRepoPickerDialog(this@MainActivity)
@@ -638,17 +861,11 @@ class MainActivity : Activity() {
         globalAiBtn = TextView(this).apply {
             text = "AI"
             contentDescription = "Toggle AI Pane and Multi-Repo Main Page"
-            textSize = 10f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
-            gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#000432"))
             setBackgroundColor(Color.parseColor("#A29BFE"))
-            setPadding(px(9), 0, px(9), 0)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
-            ).apply { marginStart = px(2) }
+            layoutParams = LinearLayout.LayoutParams(m.ctrlBtnW, m.rowH).apply { marginStart = m.gap }
             setOnClickListener {
                 if (::claudePane.isInitialized) claudePane.setPaneVisible(!claudePane.isVisible())
             }
@@ -657,20 +874,18 @@ class MainActivity : Activity() {
                 true
             }
         }
+        styleUniformBarTextBtn(globalAiBtn, m)
         ideBarGroup.addView(globalAiBtn)
 
         globalMicBtn = TextView(this).apply {
             text = "\uD83C\uDF99"
             contentDescription = "Global Patch Assist Mic"
-            textSize = 13f
+            textSize = iconSp
             gravity = Gravity.CENTER
             setTextColor(Color.parseColor("#000432"))
             setBackgroundColor(Color.parseColor("#FFF4E6"))
-            setPadding(px(8), 0, px(8), 0)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
-            ).apply { marginStart = px(2) }
+            setPadding(0, 0, 0, 0)
+            layoutParams = LinearLayout.LayoutParams(m.ctrlBtnW, m.rowH).apply { marginStart = m.gap }
             setOnClickListener { toggleGeminiVoice() }
             setOnLongClickListener {
                 showQuickMenuDialog()
@@ -679,24 +894,28 @@ class MainActivity : Activity() {
         }
         ideBarGroup.addView(globalMicBtn)
 
-        bar.addView(ideBarGroup)
+        bottomControlsRow.addView(ideBarGroup)
 
-        // Far-right single toggle: Normal <-> IDE (nothing after this)
+        // Far-right single toggle: Normal <-> IDE (exact same size as row controls)
         btnModeToggle = TextView(this).apply {
             text = "IDE"
             contentDescription = "Toggle Normal and IDE Mode"
-            textSize = 10f
             typeface = Typeface.MONOSPACE
             setTypeface(typeface, Typeface.BOLD)
-            gravity = Gravity.CENTER
-            setPadding(px(10), 0, px(10), 0)
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.MATCH_PARENT
-            ).apply { marginStart = px(2) }
+            layoutParams = LinearLayout.LayoutParams(m.normalBtnW, m.rowH).apply { marginStart = m.gap }
             setOnClickListener { setAppMode(ide = !isIdeMode) }
         }
-        bar.addView(btnModeToggle)
+        styleUniformBarTextBtn(btnModeToggle, m)
+        bottomControlsRow.addView(btnModeToggle)
+
+        bar.addView(bottomControlsRow)
+
+        bar.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+            if (v.width > 0 && v.width != lastGlobalBarW) {
+                lastGlobalBarW = v.width
+                v.post { applyGlobalBarZoom() }
+            }
+        }
 
         return bar
     }
@@ -710,6 +929,8 @@ class MainActivity : Activity() {
             normalStage.visibility = View.GONE
             topWebView.visibility = View.VISIBLE
             normalBarGroup.visibility = View.GONE
+            ideReposRow.visibility = View.VISIBLE
+            repoEndDivider.visibility = View.VISIBLE
             ideBarGroup.visibility = View.VISIBLE
             if (!topWebLoaded) {
                 topWebLoaded = true
@@ -729,6 +950,8 @@ class MainActivity : Activity() {
             topWebView.visibility = View.GONE
             topStatusPill.visibility = View.GONE
             normalStage.visibility = View.VISIBLE
+            ideReposRow.visibility = View.GONE
+            repoEndDivider.visibility = View.GONE
             ideBarGroup.visibility = View.GONE
             normalBarGroup.visibility = View.VISIBLE
             runCatching { com.q.app.fastvoice.FastVoiceService.startSafely(applicationContext) }
@@ -736,6 +959,7 @@ class MainActivity : Activity() {
             if (!silent) flash("NORMAL MODE", "Bare-metal FOMO voice armed", "green")
         }
         syncGlobalBarState()
+        applyGlobalBarZoom()
     }
 
     private fun syncGlobalBarState() {
@@ -821,10 +1045,11 @@ class MainActivity : Activity() {
         }
 
         val visible = entries.filter { GitHubRepoEngine.shortRepoKey(it.fullName).lowercase() !in hidden }
+        val m = computeGlobalBarMetrics(visible.size.coerceAtLeast(1))
         if (visible.isEmpty()) {
             val emptyLbl = TextView(this).apply {
-                text = "Tap 👁 to show repos"
-                textSize = 10f
+                text = "Tap \uD83D\uDC41 to show repos"
+                textSize = (10f * m.scale).coerceIn(8f, 13f)
                 typeface = Typeface.MONOSPACE
                 setTextColor(Color.parseColor("#FFD166"))
                 gravity = Gravity.CENTER
@@ -840,14 +1065,11 @@ class MainActivity : Activity() {
             val isCur = key.equals(activeKey, ignoreCase = true)
             val baseColor = REPO_PALETTE[idx % REPO_PALETTE.size]
             val tab = TextView(this).apply {
+                tag = "repo_tab"
                 text = entry.name
-                textSize = 10f
                 typeface = Typeface.MONOSPACE
                 setTypeface(typeface, Typeface.BOLD)
                 setTextColor(Color.parseColor("#000432"))
-                gravity = Gravity.CENTER
-                isSingleLine = true
-                setPadding(px(9), 0, px(9), 0)
                 background = GradientDrawable().apply {
                     setColor(baseColor)
                     if (isCur) {
@@ -855,10 +1077,9 @@ class MainActivity : Activity() {
                     }
                 }
                 alpha = if (isCur) 1.0f else 0.72f
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.MATCH_PARENT
-                ).apply { marginEnd = px(2) }
+                layoutParams = LinearLayout.LayoutParams(m.repoBtnW, m.rowH).apply {
+                    marginEnd = if (idx == visible.lastIndex) 0 else m.gap
+                }
                 setOnClickListener {
                     if (!isIdeMode) setAppMode(ide = true, silent = true)
                     if (::claudePane.isInitialized && claudePane.isVisible()) {
@@ -873,10 +1094,11 @@ class MainActivity : Activity() {
                     true
                 }
             }
+            styleUniformBarTextBtn(tab, m)
             repoTabsRow.addView(tab)
         }
+        applyGlobalBarZoom()
     }
-
     private fun showRepoVisibilityDialog() {
         val list = if (cachedRepoList.isNotEmpty()) cachedRepoList else GitHubRepoEngine.getCachedRepos(this)
         if (list.isEmpty()) {
@@ -1541,19 +1763,24 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun applyReflowZoom(pct: Int, persist: Boolean, notifyResize: Boolean) {
+    private fun applyReflowZoom(pct: Int, persist: Boolean, notifyResize: Boolean, syncAi: Boolean = true) {
         val clamped = pct.coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
         topZoomPct = clamped
-        val zoomVal = if (clamped == 100) "''" else "($clamped/100)"
-        val overflowVal = if (clamped == 100) "''" else "'clip'"
-        val resizeJs = if (notifyResize) "window.dispatchEvent(new Event('resize'));" else ""
-        val js = "(function(){var r=document.documentElement;if(r){r.style.zoom=$zoomVal;r.style.overflowX=$overflowVal;}if(window.scrollX){window.scrollTo(0,window.scrollY);}$resizeJs if(window.__qReportChartRects){window.__qReportChartRects();}})();"
-        topWebView.evaluateJavascript(js, null)
+        if (::topWebView.isInitialized) {
+            val zoomVal = if (clamped == 100) "''" else "($clamped/100)"
+            val overflowVal = if (clamped == 100) "''" else "'clip'"
+            val resizeJs = if (notifyResize) "window.dispatchEvent(new Event('resize'));" else ""
+            val js = "(function(){var r=document.documentElement;if(r){r.style.zoom=$zoomVal;r.style.overflowX=$overflowVal;}if(window.scrollX){window.scrollTo(0,window.scrollY);}$resizeJs if(window.__qReportChartRects){window.__qReportChartRects();}})();"
+            topWebView.evaluateJavascript(js, null)
+        }
+        applyGlobalBarZoom()
+        if (syncAi && ::claudePane.isInitialized) {
+            claudePane.setExternalZoom(clamped, persist = persist, notifyResize = notifyResize)
+        }
         if (persist) {
             getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE).edit().putInt(KEY_TOP_ZOOM, clamped).apply()
         }
     }
-
     @SuppressLint("SetJavaScriptEnabled")
     private fun configureWebView(wv: WebView) {
         wv.settings.apply {
@@ -1708,7 +1935,17 @@ class MainActivity : Activity() {
 
     private fun px(v: Int): Int = (v * dp).toInt().coerceAtLeast(1)
 
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        if (intent != null) setIntent(intent)
+        if (intent?.getBooleanExtra("ota_reopened", false) == true) {
+            com.q.app.projectq.QAutoUpdater.notifyReopened(applicationContext)
+        }
+    }
+
     override fun onPause() {
+        pausedTheme = themeSignature()
+        com.q.app.projectq.QHotTheme.removeListener(hotThemeListener)
         if (::claudePane.isInitialized) claudePane.saveAll()
         super.onPause()
     }
@@ -1729,13 +1966,20 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        if (!QPerms.allGranted(this)) {
+        if (!QPerms.coreGranted(this)) {
             startActivity(Intent(this, PermGateActivity::class.java))
             finish()
             return
         }
+        if (pausedTheme != null && pausedTheme != themeSignature()) {
+            pausedTheme = null
+            window.decorView.post { recreate() }
+            return
+        }
+        pausedTheme = null
+        com.q.app.projectq.QHotTheme.addListener(hotThemeListener)
+        com.q.app.projectq.QAutoUpdater.kickNow(applicationContext)
     }
-
     override fun onDestroy() {
         flashHideRunnable?.let { mainHandler.removeCallbacks(it) }
         topStatusHideRunnable?.let { mainHandler.removeCallbacks(it) }

@@ -44,7 +44,9 @@ class QMiniClaudePane(
     private val dp: Float,
     private val onVisibilityChanged: (Boolean) -> Unit,
     private val onToggleMic: () -> Unit,
-    private val onOpenMenu: () -> Unit
+    private val onOpenMenu: () -> Unit,
+    private val initialZoomPct: Int = 100,
+    private val onZoomChanged: (Int, Boolean, Boolean) -> Unit = { _, _, _ -> }
 ) {
     companion object {
         private const val DEFAULT_URL = "https://claude.ai"
@@ -71,7 +73,7 @@ class QMiniClaudePane(
     private val prefs = activity.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
     private val views = LinkedHashMap<Int, WebView>()
     private var current: WebView? = null
-    private var aiZoomPct: Int = prefs.getInt(KEY_AI_ZOOM, 100).coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
+    private var aiZoomPct: Int = initialZoomPct.coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
 
     private val host = FrameLayout(activity)
     private val grid = LinearLayout(activity).apply {
@@ -202,50 +204,57 @@ class QMiniClaudePane(
 
     private fun applyBottomBarZoom() {
         val s = barScale()
-        grid.setPadding(zpx(4), zpx(4), zpx(4), zpx(2))
-        bottomBar.minimumHeight = zpx(38)
-        bottomBar.setPadding(zpx(6), zpx(4), zpx(6), zpx(4))
+        val screenW = activity.resources.displayMetrics.widthPixels.coerceAtLeast(px(320))
+        val maxBtnSz = ((screenW * 0.44f - zpx(18)) / 4f).roundToInt().coerceAtLeast(px(24))
+        val btnSz = zpx(30).coerceIn(px(24), maxBtnSz)
+        val gap = zpx(4).coerceIn(px(2), px(6))
 
-        urlBar.textSize = 12f * s
-        urlBar.setPadding(zpx(10), zpx(4), zpx(10), zpx(4))
+        grid.setPadding(zpx(4), zpx(4), zpx(4), zpx(2))
+        bottomBar.minimumHeight = (btnSz + zpx(8)).coerceAtLeast(px(32))
+        bottomBar.setPadding(zpx(5), zpx(4), zpx(5), zpx(4))
+
+        urlBar.textSize = (12f * s).coerceIn(9f, 16f)
+        urlBar.setPadding(zpx(8), zpx(4), zpx(8), zpx(4))
         (urlBar.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-            lp.height = zpx(30)
-            lp.marginEnd = zpx(2)
+            lp.height = btnSz
+            lp.marginEnd = px(2)
             urlBar.layoutParams = lp
         }
 
-        val btnSz = zpx(30)
         listOf(btnGo, btnReload).forEach { b ->
-            b.textSize = 15f * s
+            b.textSize = (15f * s).coerceIn(11f, 20f)
             (b.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
                 lp.width = btnSz
                 lp.height = btnSz
+                lp.marginStart = px(2)
                 b.layoutParams = lp
             }
         }
         (btnExtract.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
             lp.width = btnSz
             lp.height = btnSz
-            lp.marginStart = zpx(4)
+            lp.marginStart = gap
             btnExtract.layoutParams = lp
         }
         (btnBotToggle.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
             lp.width = btnSz
             lp.height = btnSz
-            lp.marginStart = zpx(4)
+            lp.marginStart = gap
             btnBotToggle.layoutParams = lp
         }
         renderGrid()
     }
 
     private fun applyWebReflowZoom(wv: WebView, pct: Int, notifyResize: Boolean) {
+        val zoomVal = if (pct == 100) "''" else "'${pct}%'"
         val resizeJs = if (notifyResize) "window.dispatchEvent(new Event('resize'));" else ""
-        val js = "(function(){try{document.documentElement.style.zoom='${pct}%';$resizeJs}catch(e){}})();"
+        val js = "(function(){try{document.documentElement.style.zoom=$zoomVal;$resizeJs}catch(e){}})();"
         wv.evaluateJavascript(js, null)
     }
 
-    private fun applyAiReflowZoom(pct: Int, persist: Boolean, notifyResize: Boolean) {
-        aiZoomPct = pct.coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
+    fun setExternalZoom(pct: Int, persist: Boolean, notifyResize: Boolean) {
+        val clamped = pct.coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
+        aiZoomPct = clamped
         if (persist) {
             prefs.edit().putInt(KEY_AI_ZOOM, aiZoomPct).apply()
         }
@@ -253,20 +262,34 @@ class QMiniClaudePane(
         applyBottomBarZoom()
     }
 
+    private fun applyAiReflowZoom(pct: Int, persist: Boolean, notifyResize: Boolean) {
+        setExternalZoom(pct, persist, notifyResize)
+        onZoomChanged(aiZoomPct, persist, notifyResize)
+    }
+
     @SuppressLint("ClickableViewAccessibility")
     private fun attachReflowPinchZoom(wv: WebView) {
         var scaling = false
+        var floatZoom = aiZoomPct.toFloat()
+        var lastApplyMs = 0L
         val detector = ScaleGestureDetector(
             activity,
             object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
                 override fun onScaleBegin(d: ScaleGestureDetector): Boolean {
                     scaling = true
+                    floatZoom = aiZoomPct.toFloat()
+                    lastApplyMs = 0L
                     return true
                 }
 
                 override fun onScale(d: ScaleGestureDetector): Boolean {
-                    val next = (aiZoomPct * d.scaleFactor).roundToInt().coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
-                    if (next != aiZoomPct) {
+                    val f = d.scaleFactor
+                    if (!f.isFinite() || f <= 0f) return false
+                    floatZoom = (floatZoom * f).coerceIn(MIN_ZOOM_PCT.toFloat(), MAX_ZOOM_PCT.toFloat())
+                    val next = floatZoom.roundToInt().coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
+                    val now = android.os.SystemClock.elapsedRealtime()
+                    if (next != aiZoomPct && now - lastApplyMs >= 24L) {
+                        lastApplyMs = now
                         applyAiReflowZoom(next, persist = false, notifyResize = false)
                     }
                     return true
@@ -274,11 +297,14 @@ class QMiniClaudePane(
 
                 override fun onScaleEnd(d: ScaleGestureDetector) {
                     scaling = false
-                    applyAiReflowZoom(aiZoomPct, persist = true, notifyResize = true)
+                    val raw = floatZoom.roundToInt().coerceIn(MIN_ZOOM_PCT, MAX_ZOOM_PCT)
+                    val finalPct = if (raw in 97..103) 100 else raw
+                    applyAiReflowZoom(finalPct, persist = true, notifyResize = true)
                 }
             }
         )
-        wv.setOnTouchListener { _, ev ->
+        wv.setOnTouchListener { view, ev ->
+            if (ev.pointerCount >= 2) view.parent?.requestDisallowInterceptTouchEvent(true)
             detector.onTouchEvent(ev)
             if (ev.actionMasked == MotionEvent.ACTION_UP || ev.actionMasked == MotionEvent.ACTION_CANCEL) {
                 scaling = false
@@ -286,7 +312,6 @@ class QMiniClaudePane(
             scaling || ev.pointerCount >= 2
         }
     }
-
     private fun buildDockExtractDrawable(): Drawable {
         val density = dp
         return object : Drawable() {

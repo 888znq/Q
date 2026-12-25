@@ -8,8 +8,9 @@ Set-Location $QDir
 
 $dump = cmd /c "adb shell dumpsys package com.q.app 2>nul"
 $match = $dump | Select-String -Pattern "versionCode=(\d+)" | Select-Object -First 1
-$curVc = if ($match) { [int]$match.Matches[0].Groups[1].Value } else { 9054 }
-$nextVc = $curVc + 1
+$epochVc = [int][Math]::Floor(([DateTime]::UtcNow - [DateTime]'1970-01-01T00:00:00Z').TotalSeconds) - 1700000000
+$curVc = if ($match) { [int]$match.Matches[0].Groups[1].Value } else { 0 }
+$nextVc = [Math]::Max($curVc + 1, $epochVc)
 $verName = if ($Release) { "local.$nextVc" } else { "local.$nextVc-fast" }
 $modeLabel = if ($Release) { "RELEASE (R8)" } else { "FAST DEBUG (same keystore)" }
 
